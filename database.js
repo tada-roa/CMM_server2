@@ -42,16 +42,9 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_courses_unjudged   ON courses(posted_at) WHERE selectable IS NULL;
     CREATE INDEX IF NOT EXISTS idx_courses_selectable ON courses(id)        WHERE selectable;
 
-    -- コースごとの、営業日(JST 6:00〜翌5:59)単位の挑戦回数(attempt_count)。週間プレイ回数ランキングの集計に使う。
-    -- 「プレイ回数ランキング」で言う"プレイ回数"は attempt_count のこと（play_countではない）。
-    -- 全期間の回数は courses.attempt_count に既にあるので、ここでは直近分だけ覚えておけばよい。
-    CREATE TABLE IF NOT EXISTS course_daily_attempts (
-      course_id    TEXT   NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
-      business_day TEXT   NOT NULL,
-      attempt_count INT   NOT NULL DEFAULT 0,
-      PRIMARY KEY (course_id, business_day)
-    );
-    CREATE INDEX IF NOT EXISTS idx_course_daily_attempts_day ON course_daily_attempts(business_day);
+    -- メダル機能は見送りになったため、course_daily_attempts(週間プレイ回数ランキング用)は作成しない。
+    -- 既に作成済みの環境向けに、このテーブル自体も削除する。
+    DROP TABLE IF EXISTS course_daily_attempts;
 
     CREATE TABLE IF NOT EXISTS likes (
       id         SERIAL  PRIMARY KEY,
@@ -101,111 +94,17 @@ async function initDB() {
       ON maker_accounts(author) WHERE status = 'confirmed';
     CREATE INDEX IF NOT EXISTS idx_maker_accounts_author ON maker_accounts(author);
 
-    CREATE TABLE IF NOT EXISTS chat_sessions (
-      token      TEXT    PRIMARY KEY,
-      author     TEXT    NOT NULL,
-      ip_address TEXT,
-      created_at BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
-    );
-    ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS ip_address TEXT;
-    CREATE INDEX IF NOT EXISTS idx_chat_sessions_author ON chat_sessions(author);
-
-    CREATE TABLE IF NOT EXISTS chat_messages (
-      id         SERIAL  PRIMARY KEY,
-      author     TEXT    NOT NULL,
-      body       BYTEA   NOT NULL,
-      created_at BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
-      deleted    BOOLEAN NOT NULL DEFAULT FALSE,
-      deleted_at BIGINT
-    );
-    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT FALSE;
-    ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
-    CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_chat_messages_deleted ON chat_messages(deleted, deleted_at);
-
-    CREATE TABLE IF NOT EXISTS chat_dm (
-      id          SERIAL  PRIMARY KEY,
-      from_author TEXT    NOT NULL,
-      to_author   TEXT    NOT NULL,
-      body        BYTEA   NOT NULL,
-      created_at  BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
-      deleted     BOOLEAN NOT NULL DEFAULT FALSE,
-      deleted_at  BIGINT
-    );
-    ALTER TABLE chat_dm ADD COLUMN IF NOT EXISTS deleted BOOLEAN NOT NULL DEFAULT FALSE;
-    ALTER TABLE chat_dm ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
-    CREATE INDEX IF NOT EXISTS idx_chat_dm_from ON chat_dm(from_author, to_author, created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_chat_dm_to   ON chat_dm(to_author, from_author, created_at DESC);
-
-    CREATE TABLE IF NOT EXISTS chat_bans (
-      author     TEXT    PRIMARY KEY,
-      expires_at BIGINT  NOT NULL,
-      reason     TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS chat_reports (
-      id            SERIAL  PRIMARY KEY,
-      reporter      TEXT    NOT NULL,
-      target_author TEXT    NOT NULL,
-      reason        TEXT    NOT NULL,
-      created_at    BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
-      resolved      BOOLEAN NOT NULL DEFAULT FALSE,
-      message_kind  TEXT,
-      message_id    INT,
-      message_text  TEXT
-    );
-    ALTER TABLE chat_reports ADD COLUMN IF NOT EXISTS message_kind TEXT;
-    ALTER TABLE chat_reports ADD COLUMN IF NOT EXISTS message_id INT;
-    ALTER TABLE chat_reports ADD COLUMN IF NOT EXISTS message_text TEXT;
-    CREATE INDEX IF NOT EXISTS idx_chat_reports_resolved ON chat_reports(resolved, created_at DESC);
-    -- ユニークインデックス作成前に、既存の重複通報（同じ人が同じメッセージを複数回通報したもの）を
-    -- 一番古い1件だけ残して削除しておく（重複が残っているとユニークインデックスの作成に失敗するため）
-    -- message_kindがNULL同士の行も正しく重複とみなせるよう IS NOT DISTINCT FROM を使う
-    DELETE FROM chat_reports a
-    USING chat_reports b
-    WHERE a.message_id IS NOT NULL
-      AND a.reporter = b.reporter
-      AND a.message_kind IS NOT DISTINCT FROM b.message_kind
-      AND a.message_id = b.message_id
-      AND a.id > b.id;
-
-    -- 同じ人が同じメッセージを二重に通報できないようにする（message_idがある場合のみ）
-    -- 万が一まだ重複が残っていて作成に失敗しても、サーバー起動自体は止めずに警告だけ出す
-    DO $do$
-    BEGIN
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_reports_unique_msg
-        ON chat_reports (reporter, message_kind, message_id)
-        WHERE message_id IS NOT NULL;
-    EXCEPTION WHEN OTHERS THEN
-      RAISE NOTICE 'idx_chat_reports_unique_msg の作成に失敗しました（重複データが残っている可能性があります）: %', SQLERRM;
-    END;
-    $do$;
-
-    CREATE TABLE IF NOT EXISTS chat_blocks (
-      blocker    TEXT    NOT NULL,
-      blocked    TEXT    NOT NULL,
-      created_at BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
-      PRIMARY KEY (blocker, blocked)
-    );
-
-    CREATE TABLE IF NOT EXISTS chat_banned_words (
-      word       TEXT    PRIMARY KEY,
-      created_at BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
-    );
-
-    CREATE TABLE IF NOT EXISTS chat_dm_reads (
-      author       TEXT    NOT NULL,
-      partner      TEXT    NOT NULL,
-      last_read_id INT     NOT NULL DEFAULT 0,
-      PRIMARY KEY (author, partner)
-    );
-
-    CREATE TABLE IF NOT EXISTS chat_daily_usage (
-      author      TEXT    NOT NULL,
-      usage_date  TEXT    NOT NULL,
-      char_count  INT     NOT NULL DEFAULT 0,
-      PRIMARY KEY (author, usage_date)
-    );
+    -- チャット機能は2026年10月20日にサービスを終了し、関連コードを撤去したため、
+    -- 使っていたテーブルも削除する（既に作成済みの環境向け）。
+    DROP TABLE IF EXISTS chat_sessions;
+    DROP TABLE IF EXISTS chat_messages;
+    DROP TABLE IF EXISTS chat_dm;
+    DROP TABLE IF EXISTS chat_bans;
+    DROP TABLE IF EXISTS chat_reports;
+    DROP TABLE IF EXISTS chat_blocks;
+    DROP TABLE IF EXISTS chat_banned_words;
+    DROP TABLE IF EXISTS chat_dm_reads;
+    DROP TABLE IF EXISTS chat_daily_usage;
 
     CREATE TABLE IF NOT EXISTS daily_active_users (
       username     TEXT    NOT NULL,
@@ -615,43 +514,6 @@ async function getMakerRankingWeek(limit) {
   return results.slice(0, limit);
 }
 
-// 週間プレイ回数ランキング（職人単位: その職人の全コースの、直近7営業日分の挑戦回数(attempt_count)の合計）
-// 営業日の終わりは getBusinessDayForDisplay() に合わせる（深夜1:00〜5:59は、直前に終わった営業日を終端にする）
-async function getAuthorWeeklyPlayRanking(limit) {
-  const endDay = getBusinessDayForDisplay();
-  const startDay = shiftBusinessDay(endDay, -6);
-  const { rows } = await pool.query(
-    `SELECT c.author, COALESCE(SUM(d.attempt_count), 0) AS weekly_plays
-     FROM course_daily_attempts d
-     JOIN courses c ON c.id = d.course_id
-     WHERE d.business_day BETWEEN $1 AND $2
-     GROUP BY c.author
-     ORDER BY weekly_plays DESC
-     LIMIT $3`,
-    [startDay, endDay, limit]
-  );
-  return rows.map(r => ({ author: r.author, plays: parseInt(r.weekly_plays, 10) }));
-}
-
-// 全期間プレイ回数ランキング（職人単位: その職人の全コースの attempt_count の合計。既存の累計値をそのまま使う）
-async function getAuthorAllTimePlayRanking(limit) {
-  const { rows } = await pool.query(
-    `SELECT author, COALESCE(SUM(attempt_count), 0) AS total_plays
-     FROM courses
-     GROUP BY author
-     ORDER BY total_plays DESC
-     LIMIT $1`,
-    [limit]
-  );
-  return rows.map(r => ({ author: r.author, plays: parseInt(r.total_plays, 10) }));
-}
-
-/** 古い日次挑戦回数バケットを削除する（週間ランキングには直近7営業日分あれば十分なので、それより前は不要） */
-async function cleanupOldCourseDailyPlays(retentionDays = 14) {
-  const cutoffDay = shiftBusinessDay(getBusinessDayForDisplay(), -retentionDays);
-  await pool.query("DELETE FROM course_daily_attempts WHERE business_day < $1", [cutoffDay]);
-}
-
 // CMD=17: 職人ランキング（累計）
 // パフォーマンス改善: official_makersを1回だけ取得してSetで判定する（N+1クエリ排除）
 async function getMakerRankingAllTime(limit) {
@@ -918,23 +780,10 @@ async function incrementPlay(courseId, excludeUsername = null) {
 }
 
 async function incrementAttempt(courseId, excludeUsername = null) {
-  const { rowCount } = await pool.query(
+  await pool.query(
     "UPDATE courses SET attempt_count=attempt_count+1 WHERE id=$1 AND ($2::text IS NULL OR username <> $2::text)",
     [courseId, excludeUsername]
   );
-  // 実際にカウントされた（自作コースの除外に引っかからなかった）場合だけ、週間プレイ回数ランキング用の日次バケットも増やす。
-  // 営業日の切り替わりの谷間(深夜1:00〜5:59)はどの営業日にも属さないので、その間は日次バケットには記録しない
-  // （全期間のattempt_countへの加算はこの間も行われる。影響するのは週間ランキングの集計だけ）。
-  if (rowCount > 0) {
-    const businessDay = getBusinessDayForRecording();
-    if (businessDay) {
-      await pool.query(
-        `INSERT INTO course_daily_attempts (course_id, business_day, attempt_count) VALUES ($1, $2, 1)
-         ON CONFLICT (course_id, business_day) DO UPDATE SET attempt_count = course_daily_attempts.attempt_count + 1`,
-        [courseId, businessDay]
-      );
-    }
-  }
 }
 
 async function incrementClear(courseId, excludeUsername = null) {
@@ -1147,12 +996,9 @@ async function detectAndCleanSuspiciousLikes() {
       const actualCount = parseInt(countRows[0].count, 10);
       await pool.query("UPDATE courses SET like_count=$1 WHERE id=$2", [actualCount, courseId]);
 
+      // チャット機能は終了したため、以前はここでチャットBANも行っていたが、その処理は撤去した。
+      // ban_days・action="reset_and_ban" は、エスカレーション判定（通算検知回数での重さの決定）の記録として引き続き使う。
       const banDays = escalation.banDays;
-      const expiresAt = Math.floor(Date.now() / 1000) + banDays * 24 * 60 * 60;
-      await banChatAuthor(
-        author, expiresAt,
-        `不正いいね自動検知（${size}件、通算${priorCount + 1}回目の検知）`
-      );
 
       const { rows: incRows } = await pool.query(
         `INSERT INTO like_fraud_incidents
@@ -1308,233 +1154,6 @@ function decompressText(buf) {
   return body.toString("utf8");
 }
 
-/** ログイン: 本登録済み職人のみ。トークンを発行してchat_sessionsに保存する */
-async function chatLogin(author, password, ipAddress = null) {
-  const confirmed = await isAuthorConfirmed(author);
-  if (!confirmed) return { error: "not_registered" };
-  const ok = await verifyMakerPassword(author, password);
-  if (!ok) return { error: "invalid_password" };
-  const banned = await isChatBanned(author, ipAddress);
-  if (banned) return { error: "banned" };
-  const token = crypto.randomBytes(32).toString("hex");
-  await pool.query(
-    "INSERT INTO chat_sessions (token, author, ip_address) VALUES ($1, $2, $3)", [token, author, ipAddress || null]
-  );
-  return { token, author };
-}
-
-/** トークンからauthorを取得（無効なら null） */
-async function getAuthorByToken(token) {
-  if (!token) return null;
-  const { rows } = await pool.query(
-    "SELECT author FROM chat_sessions WHERE token=$1", [token]
-  );
-  return rows[0]?.author || null;
-}
-
-async function chatLogout(token) {
-  await pool.query("DELETE FROM chat_sessions WHERE token=$1", [token]);
-}
-
-/** 全体チャットへ投稿 */
-async function saveChatMessage(author, text) {
-  const body = compressText(text);
-  const { rows } = await pool.query(
-    "INSERT INTO chat_messages (author, body) VALUES ($1, $2) RETURNING id, created_at",
-    [author, body]
-  );
-  return rows[0];
-}
-
-/** 全体チャットの取得（idが afterId より大きいものを古い順、最大limit件） */
-async function getChatMessages(afterId, limit) {
-  const { rows } = await pool.query(
-    "SELECT id, author, body, created_at FROM chat_messages WHERE id > $1 AND deleted=FALSE ORDER BY id ASC LIMIT $2",
-    [afterId || 0, limit]
-  );
-  return rows.map(r => ({
-    id: r.id, author: r.author, text: decompressText(r.body), created_at: parseInt(r.created_at, 10),
-  }));
-}
-
-/** 初回読み込み用: 最新limit件を、古い→新しい の順で返す（一番古いメッセージから表示されるのを防ぐため） */
-async function getLatestChatMessages(limit) {
-  const { rows } = await pool.query(
-    "SELECT id, author, body, created_at FROM chat_messages WHERE deleted=FALSE ORDER BY id DESC LIMIT $1",
-    [limit]
-  );
-  return rows.reverse().map(r => ({
-    id: r.id, author: r.author, text: decompressText(r.body), created_at: parseInt(r.created_at, 10),
-  }));
-}
-
-/** 「過去にさかのぼって読み込む」用: beforeIdより古いメッセージをlimit件、古い→新しい の順で返す */
-async function getChatMessagesBefore(beforeId, limit) {
-  const { rows } = await pool.query(
-    "SELECT id, author, body, created_at FROM chat_messages WHERE id < $1 AND deleted=FALSE ORDER BY id DESC LIMIT $2",
-    [beforeId, limit]
-  );
-  return rows.reverse().map(r => ({
-    id: r.id, author: r.author, text: decompressText(r.body), created_at: parseInt(r.created_at, 10),
-  }));
-}
-
-/** 直近sinceSeconds秒以内に削除された全体チャットのメッセージID一覧 */
-async function getRecentlyDeletedChatIds(sinceSeconds = 120) {
-  const cutoff = Math.floor(Date.now() / 1000) - sinceSeconds;
-  const { rows } = await pool.query(
-    "SELECT id FROM chat_messages WHERE deleted=TRUE AND deleted_at >= $1", [cutoff]
-  );
-  return rows.map(r => r.id);
-}
-
-/** DM送信 */
-async function saveDM(fromAuthor, toAuthor, text) {
-  const body = compressText(text);
-  const { rows } = await pool.query(
-    "INSERT INTO chat_dm (from_author, to_author, body) VALUES ($1, $2, $3) RETURNING id, created_at",
-    [fromAuthor, toAuthor, body]
-  );
-  return rows[0];
-}
-
-/** 2者間のDM取得 */
-async function getDMMessages(authorA, authorB, afterId, limit) {
-  const { rows } = await pool.query(
-    `SELECT id, from_author, to_author, body, created_at FROM chat_dm
-     WHERE ((from_author=$1 AND to_author=$2) OR (from_author=$2 AND to_author=$1))
-       AND id > $3 AND deleted=FALSE
-     ORDER BY id ASC LIMIT $4`,
-    [authorA, authorB, afterId || 0, limit]
-  );
-  return rows.map(r => ({
-    id: r.id, from: r.from_author, to: r.to_author,
-    text: decompressText(r.body), created_at: parseInt(r.created_at, 10),
-  }));
-}
-
-/** 初回読み込み用: 最新limit件を、古い→新しい の順で返す */
-async function getLatestDMMessages(authorA, authorB, limit) {
-  const { rows } = await pool.query(
-    `SELECT id, from_author, to_author, body, created_at FROM chat_dm
-     WHERE ((from_author=$1 AND to_author=$2) OR (from_author=$2 AND to_author=$1))
-       AND deleted=FALSE
-     ORDER BY id DESC LIMIT $3`,
-    [authorA, authorB, limit]
-  );
-  return rows.reverse().map(r => ({
-    id: r.id, from: r.from_author, to: r.to_author,
-    text: decompressText(r.body), created_at: parseInt(r.created_at, 10),
-  }));
-}
-
-/** 「過去にさかのぼって読み込む」用: beforeIdより古いDMをlimit件、古い→新しい の順で返す */
-async function getDMMessagesBefore(authorA, authorB, beforeId, limit) {
-  const { rows } = await pool.query(
-    `SELECT id, from_author, to_author, body, created_at FROM chat_dm
-     WHERE ((from_author=$1 AND to_author=$2) OR (from_author=$2 AND to_author=$1))
-       AND id < $3 AND deleted=FALSE
-     ORDER BY id DESC LIMIT $4`,
-    [authorA, authorB, beforeId, limit]
-  );
-  return rows.reverse().map(r => ({
-    id: r.id, from: r.from_author, to: r.to_author,
-    text: decompressText(r.body), created_at: parseInt(r.created_at, 10),
-  }));
-}
-
-/** 2者間のDMで直近sinceSeconds秒以内に削除されたメッセージID一覧 */
-async function getRecentlyDeletedDMIds(authorA, authorB, sinceSeconds = 120) {
-  const cutoff = Math.floor(Date.now() / 1000) - sinceSeconds;
-  const { rows } = await pool.query(
-    `SELECT id FROM chat_dm
-     WHERE ((from_author=$1 AND to_author=$2) OR (from_author=$2 AND to_author=$1))
-       AND deleted=TRUE AND deleted_at >= $3`,
-    [authorA, authorB, cutoff]
-  );
-  return rows.map(r => r.id);
-}
-
-/** DM相手一覧（最新メッセージ時刻順・未読件数つき） */
-async function getDMPartners(author) {
-  const { rows } = await pool.query(
-    `SELECT t.partner, MAX(t.created_at) AS last_at,
-            COUNT(*) FILTER (
-              WHERE t.from_author = t.partner
-                AND t.id > COALESCE(r.last_read_id, 0)
-            ) AS unread_count
-     FROM (
-       SELECT id, to_author AS partner, from_author, created_at FROM chat_dm WHERE from_author=$1 AND deleted=FALSE
-       UNION ALL
-       SELECT id, from_author AS partner, from_author, created_at FROM chat_dm WHERE to_author=$1 AND deleted=FALSE
-     ) t
-     LEFT JOIN chat_dm_reads r ON r.author=$1 AND r.partner=t.partner
-     GROUP BY t.partner
-     ORDER BY last_at DESC`,
-    [author]
-  );
-  return rows.map(r => ({
-    author: r.partner,
-    last_at: parseInt(r.last_at, 10),
-    unread_count: parseInt(r.unread_count, 10),
-  }));
-}
-
-/** そのDM相手との会話を既読にする（現時点までの最新メッセージIDを記録） */
-async function markDMRead(author, partner) {
-  await pool.query(
-    `INSERT INTO chat_dm_reads (author, partner, last_read_id)
-     SELECT $1, $2, COALESCE(MAX(id), 0) FROM chat_dm
-     WHERE (from_author=$1 AND to_author=$2) OR (from_author=$2 AND to_author=$1)
-     ON CONFLICT (author, partner) DO UPDATE SET
-       last_read_id = GREATEST(chat_dm_reads.last_read_id, EXCLUDED.last_read_id)`,
-    [author, partner]
-  );
-}
-
-// ─────────────────────────────────────────────
-// チャット: 1日あたりの送信文字数制限
-// ─────────────────────────────────────────────
-
-/** 日本時間(JST)での今日の日付文字列 'YYYY-MM-DD' を返す */
-function getJstDateString() {
-  const jst = new Date(Date.now() + 9 * 60 * 60 * 1000);
-  const y = jst.getUTCFullYear();
-  const m = String(jst.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(jst.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-/** その職人が今日(JST)に送信した文字数の合計を取得する */
-async function getDailyCharCount(author) {
-  const day = getJstDateString();
-  const { rows } = await pool.query(
-    "SELECT char_count FROM chat_daily_usage WHERE author=$1 AND usage_date=$2",
-    [author, day]
-  );
-  return rows.length ? rows[0].char_count : 0;
-}
-
-/** 今日(JST)の送信文字数を加算する */
-async function addDailyCharCount(author, addChars) {
-  const day = getJstDateString();
-  await pool.query(
-    `INSERT INTO chat_daily_usage (author, usage_date, char_count) VALUES ($1, $2, $3)
-     ON CONFLICT (author, usage_date) DO UPDATE SET
-       char_count = chat_daily_usage.char_count + EXCLUDED.char_count`,
-    [author, day, addChars]
-  );
-}
-
-/** 古い日次使用量の記録を削除する（今日以外は不要なため） */
-async function cleanupOldDailyUsage() {
-  const today = getJstDateString();
-  const { rowCount } = await pool.query(
-    "DELETE FROM chat_daily_usage WHERE usage_date <> $1", [today]
-  );
-  if (rowCount > 0) console.log(`🗑️ 古いチャット日次使用量を ${rowCount} 件削除しました`);
-}
-
 // ─────────────────────────────────────────────
 // 営業日（6:00〜翌1:00）ごとの訪問ユーザー記録
 // ─────────────────────────────────────────────
@@ -1597,208 +1216,6 @@ async function cleanupOldDailyActiveUsers(retentionDays = 30) {
     "DELETE FROM daily_active_users WHERE first_seen_at < $1", [cutoff]
   );
   if (rowCount > 0) console.log(`🗑️ 古い訪問ユーザー記録を ${rowCount} 件削除しました`);
-}
-
-// ─────────────────────────────────────────────
-// チャット: 古いメッセージの削除（DB容量対策）
-// ─────────────────────────────────────────────
-
-/** retentionDays日より古いチャットメッセージ・DMを削除する */
-async function deleteOldChatMessages(retentionDays = 90) {
-  const cutoff = Math.floor(Date.now() / 1000) - retentionDays * 24 * 60 * 60;
-  const { rowCount: msgCount } = await pool.query(
-    "DELETE FROM chat_messages WHERE created_at < $1", [cutoff]
-  );
-  const { rowCount: dmCount } = await pool.query(
-    "DELETE FROM chat_dm WHERE created_at < $1", [cutoff]
-  );
-  if (msgCount > 0 || dmCount > 0) {
-    console.log(`🗑️ 古いチャットデータを削除しました（全体チャット: ${msgCount}件, DM: ${dmCount}件）`);
-  }
-  return { deletedMessages: msgCount, deletedDMs: dmCount };
-}
-
-/**
- * DM（chat_dm）を全件削除する。あわせてDMの既読位置（chat_dm_reads）も削除する。
- * 全体チャット（chat_messages）には一切触れない。
- */
-async function deleteAllDMs() {
-  const { rowCount: dmCount } = await pool.query("DELETE FROM chat_dm");
-  await pool.query("DELETE FROM chat_dm_reads");
-  console.log(`🗑️ DMを全件削除しました（${dmCount}件）`);
-  return { deletedDMs: dmCount };
-}
-
-// ─────────────────────────────────────────────
-// チャットBAN・通報
-// ─────────────────────────────────────────────
-
-async function banChatAuthor(author, expiresAt, reason = null) {
-  await pool.query(
-    `INSERT INTO chat_bans (author, expires_at, reason) VALUES ($1, $2, $3)
-     ON CONFLICT (author) DO UPDATE SET expires_at = EXCLUDED.expires_at, reason = EXCLUDED.reason`,
-    [author, expiresAt, reason]
-  );
-  // そのauthorが過去にチャットへログインした際のIPアドレスも全てBANする
-  // （IPアドレスを変えて別のauthor名で再ログインされてもBANが効くようにするため）
-  const { rows: ipRows } = await pool.query(
-    "SELECT DISTINCT ip_address FROM chat_sessions WHERE author=$1 AND ip_address IS NOT NULL",
-    [author]
-  );
-  for (const { ip_address } of ipRows) {
-    await pool.query(
-      `INSERT INTO chat_bans (author, expires_at, reason) VALUES ($1, $2, $3)
-       ON CONFLICT (author) DO UPDATE SET expires_at = EXCLUDED.expires_at, reason = EXCLUDED.reason`,
-      [ip_address, expiresAt, reason]
-    );
-  }
-  // BAN対象の既存セッションを全て無効化
-  await pool.query("DELETE FROM chat_sessions WHERE author=$1", [author]);
-}
-
-async function isChatBanned(author, ipAddress = null) {
-  const now = Math.floor(Date.now() / 1000);
-  const { rows } = await pool.query(
-    "SELECT 1 FROM chat_bans WHERE author=$1 AND expires_at > $2", [author, now]
-  );
-  if (rows.length > 0) return true;
-  if (ipAddress) {
-    const { rows: ipRows } = await pool.query(
-      "SELECT 1 FROM chat_bans WHERE author=$1 AND expires_at > $2", [ipAddress, now]
-    );
-    if (ipRows.length > 0) return true;
-  }
-  return false;
-}
-
-/** チャットBANを解除する（誤検知時などに管理者が使う） */
-async function unbanChatAuthor(author) {
-  const { rowCount } = await pool.query(
-    "DELETE FROM chat_bans WHERE author=$1", [author]
-  );
-  return rowCount > 0;
-}
-
-/**
- * 通報を作成する。kind('global'/'dm')とmessageIdが指定された場合、
- * 通報された時点のメッセージ本文をサーバー側で取得してスナップショット保存する
- * （後でメッセージが削除されても、通報された内容を確認できるようにするため）
- *
- * 同じ人が同じメッセージ(kind+messageId)を既に通報済みの場合は何もせず false を返す。
- * 通報を新規作成できた場合は true を返す。
- */
-async function createChatReport(reporter, targetAuthor, reason, kind = null, messageId = null) {
-  let messageText = null;
-  if (kind === "global" && messageId) {
-    const { rows } = await pool.query("SELECT body FROM chat_messages WHERE id=$1", [messageId]);
-    if (rows.length) messageText = decompressText(rows[0].body);
-  } else if (kind === "dm" && messageId) {
-    const { rows } = await pool.query("SELECT body FROM chat_dm WHERE id=$1", [messageId]);
-    if (rows.length) messageText = decompressText(rows[0].body);
-  }
-  const { rowCount } = await pool.query(
-    `INSERT INTO chat_reports (reporter, target_author, reason, message_kind, message_id, message_text)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     ON CONFLICT (reporter, message_kind, message_id) WHERE message_id IS NOT NULL DO NOTHING`,
-    [reporter, targetAuthor, reason, kind, messageId || null, messageText]
-  );
-  return rowCount > 0;
-}
-
-async function listChatReports() {
-  const { rows } = await pool.query(
-    `SELECT id, reporter, target_author, reason, created_at, message_kind, message_id, message_text
-     FROM chat_reports WHERE resolved=FALSE ORDER BY created_at ASC`
-  );
-  return rows;
-}
-
-async function resolveChatReport(id) {
-  const { rowCount } = await pool.query(
-    "UPDATE chat_reports SET resolved=TRUE WHERE id=$1", [id]
-  );
-  return rowCount > 0;
-}
-
-// ─────────────────────────────────────────────
-// メッセージ削除（自分が送ったものだけ）
-// ─────────────────────────────────────────────
-
-async function deleteChatMessage(id, author) {
-  const { rowCount } = await pool.query(
-    `UPDATE chat_messages SET deleted=TRUE, deleted_at=EXTRACT(EPOCH FROM NOW())::BIGINT
-     WHERE id=$1 AND author=$2 AND deleted=FALSE`,
-    [id, author]
-  );
-  return rowCount > 0;
-}
-
-async function deleteDMMessage(id, author) {
-  const { rowCount } = await pool.query(
-    `UPDATE chat_dm SET deleted=TRUE, deleted_at=EXTRACT(EPOCH FROM NOW())::BIGINT
-     WHERE id=$1 AND from_author=$2 AND deleted=FALSE`,
-    [id, author]
-  );
-  return rowCount > 0;
-}
-
-// ─────────────────────────────────────────────
-// ブロック
-// ─────────────────────────────────────────────
-
-async function blockAuthor(blocker, blocked) {
-  await pool.query(
-    `INSERT INTO chat_blocks (blocker, blocked) VALUES ($1, $2)
-     ON CONFLICT (blocker, blocked) DO NOTHING`,
-    [blocker, blocked]
-  );
-}
-
-async function unblockAuthor(blocker, blocked) {
-  await pool.query(
-    "DELETE FROM chat_blocks WHERE blocker=$1 AND blocked=$2", [blocker, blocked]
-  );
-}
-
-async function getBlockedAuthors(blocker) {
-  const { rows } = await pool.query(
-    "SELECT blocked FROM chat_blocks WHERE blocker=$1 ORDER BY created_at DESC", [blocker]
-  );
-  return rows.map(r => r.blocked);
-}
-
-/** blockerがblockedをブロックしているかどうか */
-async function isAuthorBlocked(blocker, blocked) {
-  const { rows } = await pool.query(
-    "SELECT 1 FROM chat_blocks WHERE blocker=$1 AND blocked=$2", [blocker, blocked]
-  );
-  return rows.length > 0;
-}
-
-// ─────────────────────────────────────────────
-// 禁止ワード（NGワード）
-// リストはコードに直書きせず、DBで管理する。管理ページから追加・削除する。
-// ─────────────────────────────────────────────
-
-async function listBannedWords() {
-  const { rows } = await pool.query(
-    "SELECT word FROM chat_banned_words ORDER BY created_at ASC"
-  );
-  return rows.map(r => r.word);
-}
-
-async function addBannedWord(word) {
-  await pool.query(
-    "INSERT INTO chat_banned_words (word) VALUES ($1) ON CONFLICT (word) DO NOTHING",
-    [word]
-  );
-}
-
-async function removeBannedWord(word) {
-  const { rowCount } = await pool.query(
-    "DELETE FROM chat_banned_words WHERE word=$1", [word]
-  );
-  return rowCount > 0;
 }
 
 // ─────────────────────────────────────────────
@@ -2169,7 +1586,6 @@ async function resetAuthorAndRevoke(author) {
     const { rowCount: accountsRevoked } = await client.query(
       "UPDATE maker_accounts SET status = 'pending' WHERE author = $1 AND status = 'confirmed'", [author]
     );
-    await client.query("DELETE FROM chat_sessions WHERE author = $1", [author]);
     await client.query("COMMIT");
     return { likesDeleted, coursesReset, accountsRevoked };
   } catch (e) {
@@ -3193,18 +2609,11 @@ module.exports = {
   getMakerStatus, registerMakerConfirmed, registerMakerPending, verifyMakerPassword, hasRegisteredToday,
   listPendingMakers, approvePendingMaker, rejectPendingMaker,
   calcMakerPointAllTime, calcMakerPointWeekly,
-  chatLogin, getAuthorByToken, chatLogout,
-  saveChatMessage, getChatMessages, getLatestChatMessages, getChatMessagesBefore,
-  saveDM, getDMMessages, getLatestDMMessages, getDMMessagesBefore, getDMPartners, markDMRead,
-  getDailyCharCount, addDailyCharCount, cleanupOldDailyUsage, deleteOldChatMessages, deleteAllDMs,
+
   getBusinessDayForRecording, getBusinessDayForDisplay,
   recordDailyActiveUser, countDailyActiveUsers, cleanupOldDailyActiveUsers,
-  getRecentlyDeletedChatIds, getRecentlyDeletedDMIds,
-  banChatAuthor, unbanChatAuthor, isChatBanned, createChatReport, listChatReports, resolveChatReport,
+
   detectAndCleanSuspiciousLikes, listLikeFraudIncidents,
-  deleteChatMessage, deleteDMMessage,
-  blockAuthor, unblockAuthor, getBlockedAuthors, isAuthorBlocked,
-  listBannedWords, addBannedWord, removeBannedWord,
   isCmdDisabled, listDisabledCmds, addDisabledCmd, removeDisabledCmd,
   getBypassInfo, getBypassUsername, issueBypassUsername, clearBypassUsername,
   listCoursesByDisposableLikers,
@@ -3219,7 +2628,6 @@ module.exports = {
   BATTLE_MAX_PLAYERS, startBattleRoom, getBattleRoomInfo, getActiveBattleRoom, finishBattleRoom, settleExpiredBattleRooms, cleanupOldBattleRooms,
   recordAuthentication, getUnauthenticatedAuthors, cleanupOldBattleAuth, BATTLE_AUTH_VALID_SECONDS,
   getServerSetting, setServerSetting,
-  getAuthorWeeklyPlayRanking, getAuthorAllTimePlayRanking, cleanupOldCourseDailyPlays,
   getBattleRankingWeek, getBattleRankingAll, cleanupOldBattleMatches,
   countNonAirBlocks, judgeUnjudgedCourses, applySelectableThreshold,
   pickRandomSelectableCourse, getBattleRoomCourse, peekBattleRoomCourse, pruneBattleRoomCourses,

@@ -79,39 +79,6 @@
       <div id="ban-msg" class="msg"></div>
     </div>
 
-    <!-- 職人チャットBAN -->
-    <div class="card">
-      <h2>💬 職人チャットBAN</h2>
-      <label>職人名 (author)</label>
-      <input id="chat-ban-author" type="text" placeholder="author">
-      <label>BAN期間</label>
-      <select id="chat-ban-duration">
-        <option value="86400">1日</option>
-        <option value="259200">3日</option>
-        <option value="604800">7日</option>
-        <option value="1209600">14日</option>
-        <option value="2592000">30日</option>
-        <option value="31536000">365日</option>
-        <option value="9999999999">永久</option>
-      </select>
-      <label>理由（任意）</label>
-      <input id="chat-ban-reason" type="text" placeholder="理由">
-      <button class="btn-warn" onclick="banChatAuthor()">チャットからBAN</button>
-      <div id="chat-ban-msg" class="msg"></div>
-    </div>
-
-    <!-- 職人チャットBAN解除 -->
-    <div class="card">
-      <h2>🔓 職人チャットBAN解除</h2>
-      <p style="font-size:0.85rem;color:#94a3b8;margin-bottom:0.75rem;">
-        不正いいねの自動検知など、誤ってBANされた場合の解除に使用します。
-      </p>
-      <label>職人名 (author)</label>
-      <input id="chat-unban-author" type="text" placeholder="author">
-      <button class="btn-neutral" onclick="unbanChatAuthor()">BAN解除</button>
-      <div id="chat-unban-msg" class="msg"></div>
-    </div>
-
     <!-- 不正いいね検知履歴 -->
     <div class="card wide">
       <h2>⚠️ 不正いいね自動検知履歴</h2>
@@ -137,44 +104,6 @@
             <tr><th>コースID</th><th>職人</th><th>削除件数</th><th>使い捨て比率</th><th>通算回数</th><th>対応</th><th>BAN日数</th><th>検知日時</th><th>復元</th></tr>
           </thead>
           <tbody id="fraud-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- チャット通報一覧 -->
-    <div class="card wide">
-      <h2>🚨 チャット通報一覧</h2>
-      <button class="btn-neutral" onclick="loadChatReports()">一覧を読み込む</button>
-      <div id="report-msg" class="msg"></div>
-      <div id="report-empty" class="empty" style="display:none;">未解決の通報はありません</div>
-      <div class="table-wrap">
-        <table id="report-table" style="display:none;">
-          <thead>
-            <tr><th>通報者</th><th>対象職人</th><th>理由</th><th>通報されたメッセージ</th><th>通報日時</th><th>操作</th></tr>
-          </thead>
-          <tbody id="report-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- 禁止ワード管理 -->
-    <div class="card wide">
-      <h2>🈲 禁止ワード管理</h2>
-      <p style="font-size:0.85rem;color:#94a3b8;margin-bottom:0.75rem;">
-        ここに登録した単語を含むメッセージ（全角・半角や大文字小文字は区別されません）は、全体チャット・DMともに送信できなくなります。
-      </p>
-      <div style="display:flex;gap:0.5rem;">
-        <input id="banned-word-input" type="text" placeholder="追加する単語" style="margin-top:0;">
-        <button class="btn-warn" style="margin-top:0;width:auto;padding:0.6rem 1.2rem;" onclick="addBannedWord()">追加</button>
-      </div>
-      <div id="banned-word-msg" class="msg"></div>
-      <div id="banned-word-empty" class="empty" style="display:none;">登録された禁止ワードはありません</div>
-      <div class="table-wrap">
-        <table id="banned-word-table" style="display:none;">
-          <thead>
-            <tr><th>単語</th><th>操作</th></tr>
-          </thead>
-          <tbody id="banned-word-tbody"></tbody>
         </table>
       </div>
     </div>
@@ -389,17 +318,6 @@
       else showMsg("ban-msg", data.error || "エラーが発生しました", false);
     }
 
-    async function banChatAuthor() {
-      const author   = document.getElementById("chat-ban-author").value.trim();
-      const duration = document.getElementById("chat-ban-duration").value;
-      const reason   = document.getElementById("chat-ban-reason").value.trim();
-      if (!author) { showMsg("chat-ban-msg", "職人名を入力してください", false); return; }
-      const data = await apiFetch("/api/chat-ban", { author, duration, reason, _msgId: "chat-ban-msg" });
-      if (!data) return;
-      if (data.ok) showMsg("chat-ban-msg", "チャットからBANしました", true);
-      else showMsg("chat-ban-msg", data.error || "エラーが発生しました", false);
-    }
-
     async function apiGet(path, msgId) {
       let auth = getAuth();
       if (!auth) {
@@ -422,77 +340,10 @@
       return d.toLocaleString("ja-JP");
     }
 
-    async function loadChatReports() {
-      const data = await apiGet("/api/chat-reports", "report-msg");
-      if (!data) return;
-      if (!data.ok) { showMsg("report-msg", data.error || "取得に失敗しました", false); return; }
-
-      const tbody = document.getElementById("report-tbody");
-      const table = document.getElementById("report-table");
-      const empty = document.getElementById("report-empty");
-      tbody.innerHTML = "";
-
-      if (!data.reports.length) {
-        table.style.display = "none";
-        empty.style.display = "block";
-        document.getElementById("report-msg").className = "msg";
-        return;
-      }
-
-      table.style.display = "table";
-      empty.style.display = "none";
-
-      for (const r of data.reports) {
-        const tr = document.createElement("tr");
-        const kindLabel = r.message_kind === "global" ? "全体" : r.message_kind === "dm" ? "DM" : "";
-        const messageCell = r.message_text
-          ? `<span style="color:#94a3b8;font-size:0.8rem;">${kindLabel ? "[" + kindLabel + "] " : ""}</span>${escapeHtml(r.message_text)}`
-          : `<span style="color:#64748b;">（メッセージ指定なし）</span>`;
-        tr.innerHTML = `
-          <td>${escapeHtml(r.reporter)}</td>
-          <td>${escapeHtml(r.target_author)}</td>
-          <td>${escapeHtml(r.reason)}</td>
-          <td>${messageCell}</td>
-          <td>${formatCreatedAt(r.created_at)}</td>
-          <td class="actions">
-            <button class="btn-neutral" data-id="${r.id}" data-action="resolve">解決済みにする</button>
-          </td>
-        `;
-        tbody.appendChild(tr);
-      }
-
-      tbody.querySelectorAll("button").forEach(btn => {
-        btn.addEventListener("click", () => resolveChatReport(btn.dataset.id));
-      });
-
-      document.getElementById("report-msg").className = "msg";
-    }
-
-    async function resolveChatReport(id) {
-      const data = await apiFetch("/api/chat-resolve-report", { id: parseInt(id, 10), _msgId: "report-msg" });
-      if (!data) return;
-      if (data.ok) {
-        showMsg("report-msg", "解決済みにしました", true);
-        loadChatReports();
-      } else {
-        showMsg("report-msg", "処理に失敗しました", false);
-      }
-    }
-
     function escapeHtml(str) {
       const div = document.createElement("div");
       div.textContent = str;
       return div.innerHTML;
-    }
-
-    // ── チャットBAN解除 ──
-    async function unbanChatAuthor() {
-      const author = document.getElementById("chat-unban-author").value.trim();
-      if (!author) { showMsg("chat-unban-msg", "職人名を入力してください", false); return; }
-      const data = await apiFetch("/api/chat-unban", { author, _msgId: "chat-unban-msg" });
-      if (!data) return;
-      if (data.ok) showMsg("chat-unban-msg", "BANを解除しました", true);
-      else showMsg("chat-unban-msg", "対象のBANが見つかりませんでした", false);
     }
 
     // ── 不正いいね検知履歴 ──
@@ -655,68 +506,6 @@
         loadFraudIncidents();
       } else {
         showMsg("fraud-msg", data.error || "エラーが発生しました", false);
-      }
-    }
-
-    // ── 禁止ワード管理 ──
-    async function loadBannedWords() {
-      const data = await apiGet("/api/banned-words", "banned-word-msg");
-      if (!data) return;
-      if (!data.ok) { showMsg("banned-word-msg", data.error || "取得に失敗しました", false); return; }
-
-      const tbody = document.getElementById("banned-word-tbody");
-      const table = document.getElementById("banned-word-table");
-      const empty = document.getElementById("banned-word-empty");
-      tbody.innerHTML = "";
-
-      if (!data.words.length) {
-        table.style.display = "none";
-        empty.style.display = "block";
-        return;
-      }
-
-      table.style.display = "table";
-      empty.style.display = "none";
-
-      for (const word of data.words) {
-        const tr = document.createElement("tr");
-        tr.innerHTML = `
-          <td>${escapeHtml(word)}</td>
-          <td class="actions">
-            <button class="btn-danger" data-word="${escapeHtml(word)}">削除</button>
-          </td>
-        `;
-        tbody.appendChild(tr);
-      }
-
-      tbody.querySelectorAll("button").forEach(btn => {
-        btn.addEventListener("click", () => removeBannedWord(btn.dataset.word));
-      });
-    }
-
-    async function addBannedWord() {
-      const input = document.getElementById("banned-word-input");
-      const word = input.value.trim();
-      if (!word) { showMsg("banned-word-msg", "単語を入力してください", false); return; }
-      const data = await apiFetch("/api/banned-words", { word, _msgId: "banned-word-msg" });
-      if (!data) return;
-      if (data.ok) {
-        input.value = "";
-        showMsg("banned-word-msg", "追加しました", true);
-        loadBannedWords();
-      } else {
-        showMsg("banned-word-msg", data.error || "エラーが発生しました", false);
-      }
-    }
-
-    async function removeBannedWord(word) {
-      const data = await apiFetch("/api/banned-words-delete", { word, _msgId: "banned-word-msg" });
-      if (!data) return;
-      if (data.ok) {
-        showMsg("banned-word-msg", "削除しました", true);
-        loadBannedWords();
-      } else {
-        showMsg("banned-word-msg", "削除に失敗しました", false);
       }
     }
 

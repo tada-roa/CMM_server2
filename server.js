@@ -610,6 +610,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
       return;
     }
     await db.recordAuthentication(author);
+    console.log(`🔐 [battle] CMD=87 認証: 職人「${author}」（送信者=${username}）を認証済みにしました`);
     await sendCloud(setter, randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(CMD.USER_AUTH));
     return;
   }
@@ -1128,125 +1129,6 @@ async function handleManageAPI(req, res) {
     return;
   }
 
-  // GET /api/chat-reports (未解決の通報一覧)
-  if (req.method === "GET" && pathname === "/api/chat-reports") {
-    try {
-      const reports = await db.listChatReports();
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, reports }));
-    } catch (e) {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: e.message }));
-    }
-    return;
-  }
-
-  // POST /api/chat-resolve-report
-  if (req.method === "POST" && pathname === "/api/chat-resolve-report") {
-    let body = "";
-    req.on("data", d => body += d);
-    req.on("end", async () => {
-      try {
-        const { id } = JSON.parse(body);
-        if (!id) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "id は必須です" }));
-          return;
-        }
-        const ok = await db.resolveChatReport(id);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok }));
-      } catch (e) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: e.message }));
-      }
-    });
-    return;
-  }
-
-  // POST /api/chat-ban (チャットからのみBAN。ゲーム内投稿等には影響しない)
-  if (req.method === "POST" && pathname === "/api/chat-ban") {
-    let body = "";
-    req.on("data", d => body += d);
-    req.on("end", async () => {
-      try {
-        const { author, duration, reason } = JSON.parse(body);
-        if (!author || !duration) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "author, duration は必須です" }));
-          return;
-        }
-        const expiresAt = Math.floor(Date.now() / 1000) + parseInt(duration, 10);
-        await db.banChatAuthor(author, expiresAt, reason || null);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
-      } catch (e) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: e.message }));
-      }
-    });
-    return;
-  }
-
-  // GET /api/banned-words (禁止ワード一覧)
-  if (req.method === "GET" && pathname === "/api/banned-words") {
-    try {
-      const words = await db.listBannedWords();
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, words }));
-    } catch (e) {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: e.message }));
-    }
-    return;
-  }
-
-  // POST /api/banned-words (禁止ワード追加)
-  if (req.method === "POST" && pathname === "/api/banned-words") {
-    let body = "";
-    req.on("data", d => body += d);
-    req.on("end", async () => {
-      try {
-        const { word } = JSON.parse(body);
-        if (!word || typeof word !== "string" || !word.trim()) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "word は必須です" }));
-          return;
-        }
-        await db.addBannedWord(word.trim());
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
-      } catch (e) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: e.message }));
-      }
-    });
-    return;
-  }
-
-  // POST /api/banned-words-delete (禁止ワード削除)
-  if (req.method === "POST" && pathname === "/api/banned-words-delete") {
-    let body = "";
-    req.on("data", d => body += d);
-    req.on("end", async () => {
-      try {
-        const { word } = JSON.parse(body);
-        if (!word) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "word は必須です" }));
-          return;
-        }
-        const ok = await db.removeBannedWord(word);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok }));
-      } catch (e) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: e.message }));
-      }
-    });
-    return;
-  }
-
   // GET /api/like-fraud-incidents (不正いいね自動検知の履歴一覧)
   if (req.method === "GET" && pathname === "/api/like-fraud-incidents") {
     try {
@@ -1270,29 +1152,6 @@ async function handleManageAPI(req, res) {
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: e.message }));
     }
-    return;
-  }
-
-  // POST /api/chat-unban (チャットBANの解除。自動検知の誤検知対応など)
-  if (req.method === "POST" && pathname === "/api/chat-unban") {
-    let body = "";
-    req.on("data", d => body += d);
-    req.on("end", async () => {
-      try {
-        const { author } = JSON.parse(body);
-        if (!author) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "author は必須です" }));
-          return;
-        }
-        const ok = await db.unbanChatAuthor(author);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok }));
-      } catch (e) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: e.message }));
-      }
-    });
     return;
   }
 
@@ -1533,369 +1392,11 @@ async function handleManageAPI(req, res) {
 // 職人チャット用 公開API（Basic認証不要、トークン認証）
 // ─────────────────────────────────────────────
 
-// 連投対策: authorごとに直近送信時刻を記録し、最小送信間隔を強制する
-const chatLastSentAt = new Map();
-const CHAT_MIN_INTERVAL_MS = 60 * 1000; // 最短送信間隔（全体チャット・DM共通で1分）
-const CHAT_MAX_LENGTH = 100;            // 1メッセージの最大文字数
-const CHAT_DAILY_CHAR_LIMIT = 5000;     // 1職人が1日(JST)に送信できる合計文字数
-const CHAT_NIGHT_START_HOUR = 1;        // この時刻(JST)から
-const CHAT_NIGHT_END_HOUR   = 6;        // この時刻(JST)までチャット送信を停止する
-
-// 通報の連投対策: 通報者ごとに直近の通報時刻を記録し、最短間隔を強制する
-const chatReportLastAt = new Map();
-const CHAT_REPORT_COOLDOWN_MS = 10 * 60 * 1000; // 通報のクールダウン（10分）
-
-// ── サービス終了 ──
-// 2026年10月20日 午前3時(JST)以降は、全体チャット・DMの新規メッセージをすべて拒否する
-const CHAT_SERVICE_END_AT = Date.parse("2026-10-20T03:00:00+09:00");
-const CHAT_SERVICE_END_MESSAGE = "職人チャットは2026年10/20をもってサービスを終了しました。ご利用ありがとうございました。";
-
-/** サービス終了時刻(JST 2026/10/20 3:00)を過ぎているかどうか */
-function isChatServiceEnded() {
-  return Date.now() >= CHAT_SERVICE_END_AT;
-}
-
-/** 終了後は送信を拒否して終了メッセージを返す。拒否した場合 true */
-function rejectIfChatServiceEnded(res) {
-  if (!isChatServiceEnded()) return false;
-  sendJson(res, 403, {
-    error: CHAT_SERVICE_END_MESSAGE,
-    code: "service_ended",
-    message: CHAT_SERVICE_END_MESSAGE,
-  });
-  return true;
-}
-
-/** 現在が深夜停止時間帯(JST 1:00〜6:00)かどうか */
-function isChatNightMode() {
-  const jstHour = parseInt(
-    new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Tokyo", hour: "2-digit", hourCycle: "h23" }).format(new Date()),
-    10
-  );
-  return jstHour >= CHAT_NIGHT_START_HOUR && jstHour < CHAT_NIGHT_END_HOUR;
-}
-
-// ── 禁止ワード（NGワード）チェック ──
-// 単語リストはコードに直書きせず、DB(chat_banned_words)で管理する。管理ページから追加・削除できる。
-function normalizeForBanCheck(text) {
-  // 全角/半角・大文字小文字の表記ゆれを吸収してから比較する
-  return text.normalize("NFKC").toLowerCase();
-}
-
-async function containsBannedWord(text) {
-  const words = await db.listBannedWords();
-  if (!words.length) return false;
-  const normalizedText = normalizeForBanCheck(text);
-  return words.some(w => normalizedText.includes(normalizeForBanCheck(w)));
-}
-
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    let body = "";
-    req.on("data", d => { body += d; if (body.length > 1e6) req.destroy(); });
-    req.on("end", () => {
-      try { resolve(body ? JSON.parse(body) : {}); }
-      catch (e) { reject(e); }
-    });
-    req.on("error", reject);
-  });
-}
-
-function getBearerToken(req) {
-  const auth = req.headers["authorization"] || "";
-  const m = auth.match(/^Bearer (.+)$/);
-  return m ? m[1] : null;
-}
-
-// RenderはプロキシごしなのでX-Forwarded-Forの先頭を実クライアントIPとして扱う
-function getClientIp(req) {
-  const xff = req.headers["x-forwarded-for"];
-  if (xff) return xff.split(",")[0].trim();
-  return req.socket?.remoteAddress || null;
-}
-
 function sendJson(res, status, obj) {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(obj));
 }
 
-async function requireChatAuth(req, res) {
-  const token = getBearerToken(req);
-  const author = await db.getAuthorByToken(token);
-  if (!author) {
-    sendJson(res, 401, { error: "unauthorized" });
-    return null;
-  }
-  const banned = await db.isChatBanned(author);
-  if (banned) {
-    sendJson(res, 403, { error: "banned" });
-    return null;
-  }
-  return author;
-}
-
-async function handleChatAPI(req, res) {
-  const url = new URL(req.url, "http://localhost");
-  const pathname = url.pathname;
-
-  // POST /api/chat/login
-  if (req.method === "POST" && pathname === "/api/chat/login") {
-    try {
-      const { author, password } = await readJsonBody(req);
-      if (!isValidStr(author) || !isValidStr(password)) {
-        return sendJson(res, 400, { error: "author, password は必須です" });
-      }
-      const ip = getClientIp(req);
-      const result = await db.chatLogin(author, password, ip);
-      if (result.error) return sendJson(res, 401, { error: result.error });
-      return sendJson(res, 200, { ok: true, token: result.token, author: result.author });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // POST /api/chat/logout
-  if (req.method === "POST" && pathname === "/api/chat/logout") {
-    const token = getBearerToken(req);
-    if (token) await db.chatLogout(token);
-    return sendJson(res, 200, { ok: true });
-  }
-
-  // GET /api/chat/messages?after=ID  （全体チャットは誰でも閲覧可、ログイン不要）
-  // ログイン中の場合はトークンから確実に自分のメッセージかどうか(self)を判定して返す
-  if (req.method === "GET" && pathname === "/api/chat/messages") {
-    try {
-      const beforeId = parseInt(url.searchParams.get("before") || "0", 10);
-      const afterId = parseInt(url.searchParams.get("after") || "0", 10);
-      const token = getBearerToken(req);
-      const currentAuthor = token ? await db.getAuthorByToken(token) : null;
-      let messages;
-      if (beforeId > 0) {
-        // 「過去のメッセージを読み込む」: beforeIdより古いものをさかのぼって取得
-        messages = await db.getChatMessagesBefore(beforeId, 50);
-      } else if (afterId > 0) {
-        messages = await db.getChatMessages(afterId, 100);
-      } else {
-        // 初回読み込み(after未指定/0)は一番古いメッセージからではなく、最新分から表示する
-        messages = await db.getLatestChatMessages(50);
-      }
-      const enriched = messages.map(m => ({ ...m, self: currentAuthor ? m.author === currentAuthor : false }));
-      const deletedIds = beforeId > 0 ? [] : await db.getRecentlyDeletedChatIds(120);
-      return sendJson(res, 200, { ok: true, messages: enriched, deletedIds });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // POST /api/chat/send  { text }  （ログイン必須）
-  if (req.method === "POST" && pathname === "/api/chat/send") {
-    if (rejectIfChatServiceEnded(res)) return;
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      if (isChatNightMode()) {
-        return sendJson(res, 403, { error: "night_mode" });
-      }
-      const { text } = await readJsonBody(req);
-      if (!isValidStr(text) || text.length > CHAT_MAX_LENGTH) {
-        return sendJson(res, 400, { error: "不正なメッセージです" });
-      }
-      if (await containsBannedWord(text)) {
-        return sendJson(res, 400, { error: "inappropriate_content" });
-      }
-      const lastSent = chatLastSentAt.get(author) || 0;
-      if (Date.now() - lastSent < CHAT_MIN_INTERVAL_MS) {
-        return sendJson(res, 429, { error: "送信間隔が短すぎます" });
-      }
-      const todayChars = await db.getDailyCharCount(author);
-      if (todayChars + text.length > CHAT_DAILY_CHAR_LIMIT) {
-        return sendJson(res, 400, { error: "daily_limit_exceeded" });
-      }
-      chatLastSentAt.set(author, Date.now());
-      const saved = await db.saveChatMessage(author, text.trim());
-      await db.addDailyCharCount(author, text.length);
-      return sendJson(res, 200, { ok: true, id: saved.id, created_at: parseInt(saved.created_at, 10) });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // GET /api/chat/dm/partners （ログイン必須）
-  if (req.method === "GET" && pathname === "/api/chat/dm/partners") {
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      const partners = await db.getDMPartners(author);
-      return sendJson(res, 200, { ok: true, partners });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // GET /api/chat/dm/messages?with=author&after=ID （ログイン必須）
-  // 送信者=自分のトークンかどうかで確実にself判定を行う
-  // このスレッドを開いた＝既読とみなし、既読位置を更新する（LINEのような未読数表示のため）
-  if (req.method === "GET" && pathname === "/api/chat/dm/messages") {
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      const withAuthor = url.searchParams.get("with");
-      if (!isValidStr(withAuthor)) return sendJson(res, 400, { error: "withは必須です" });
-      const beforeId = parseInt(url.searchParams.get("before") || "0", 10);
-      const afterId = parseInt(url.searchParams.get("after") || "0", 10);
-      let messages;
-      if (beforeId > 0) {
-        // 「過去のメッセージを読み込む」: beforeIdより古いものをさかのぼって取得
-        messages = await db.getDMMessagesBefore(author, withAuthor, beforeId, 50);
-      } else if (afterId > 0) {
-        messages = await db.getDMMessages(author, withAuthor, afterId, 100);
-      } else {
-        // 初回読み込み(after未指定/0)は一番古いメッセージからではなく、最新分から表示する
-        messages = await db.getLatestDMMessages(author, withAuthor, 50);
-      }
-      const enriched = messages.map(m => ({ ...m, self: m.from === author }));
-      const deletedIds = beforeId > 0 ? [] : await db.getRecentlyDeletedDMIds(author, withAuthor, 120);
-      if (beforeId === 0) await db.markDMRead(author, withAuthor); // 過去読み込み時は既読更新しない
-      return sendJson(res, 200, { ok: true, messages: enriched, deletedIds });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // POST /api/chat/dm/send  { to, text } （ログイン必須）
-  if (req.method === "POST" && pathname === "/api/chat/dm/send") {
-    if (rejectIfChatServiceEnded(res)) return;
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      if (isChatNightMode()) {
-        return sendJson(res, 403, { error: "night_mode" });
-      }
-      const { to, text } = await readJsonBody(req);
-      if (!isValidStr(to) || !isValidStr(text) || text.length > CHAT_MAX_LENGTH) {
-        return sendJson(res, 400, { error: "不正なメッセージです" });
-      }
-      if (to === author) return sendJson(res, 400, { error: "自分自身には送信できません" });
-      if (await db.isAuthorBlocked(author, to)) {
-        return sendJson(res, 403, { error: "blocked_recipient" });
-      }
-      if (await containsBannedWord(text)) {
-        return sendJson(res, 400, { error: "inappropriate_content" });
-      }
-      const lastSent = chatLastSentAt.get(author) || 0;
-      if (Date.now() - lastSent < CHAT_MIN_INTERVAL_MS) {
-        return sendJson(res, 429, { error: "送信間隔が短すぎます" });
-      }
-      const todayChars = await db.getDailyCharCount(author);
-      if (todayChars + text.length > CHAT_DAILY_CHAR_LIMIT) {
-        return sendJson(res, 400, { error: "daily_limit_exceeded" });
-      }
-      chatLastSentAt.set(author, Date.now());
-      const saved = await db.saveDM(author, to, text.trim());
-      await db.addDailyCharCount(author, text.length);
-      return sendJson(res, 200, { ok: true, id: saved.id, created_at: parseInt(saved.created_at, 10) });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // POST /api/chat/report  { target_author, reason } （ログイン必須）
-  if (req.method === "POST" && pathname === "/api/chat/report") {
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      const { target_author, reason, message_id, kind } = await readJsonBody(req);
-      if (!isValidStr(target_author) || !isValidStr(reason)) {
-        return sendJson(res, 400, { error: "target_author, reason は必須です" });
-      }
-      const lastReportAt = chatReportLastAt.get(author) || 0;
-      if (Date.now() - lastReportAt < CHAT_REPORT_COOLDOWN_MS) {
-        return sendJson(res, 429, { error: "report_cooldown" });
-      }
-      const validKind = (kind === "global" || kind === "dm") ? kind : null;
-      const validMessageId = validKind && Number.isInteger(message_id) ? message_id : null;
-      const created = await db.createChatReport(author, target_author, reason.slice(0, 500), validKind, validMessageId);
-      if (!created) {
-        return sendJson(res, 400, { error: "already_reported" });
-      }
-      chatReportLastAt.set(author, Date.now());
-      return sendJson(res, 200, { ok: true });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // POST /api/chat/delete  { id } （全体チャット・自分のメッセージのみ削除可）
-  if (req.method === "POST" && pathname === "/api/chat/delete") {
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      const { id } = await readJsonBody(req);
-      if (!id) return sendJson(res, 400, { error: "id は必須です" });
-      const ok = await db.deleteChatMessage(id, author);
-      return sendJson(res, 200, { ok });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // POST /api/chat/dm/delete  { id } （DM・自分のメッセージのみ削除可）
-  if (req.method === "POST" && pathname === "/api/chat/dm/delete") {
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      const { id } = await readJsonBody(req);
-      if (!id) return sendJson(res, 400, { error: "id は必須です" });
-      const ok = await db.deleteDMMessage(id, author);
-      return sendJson(res, 200, { ok });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // GET /api/chat/blocked （自分のブロック一覧）
-  if (req.method === "GET" && pathname === "/api/chat/blocked") {
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      const blocked = await db.getBlockedAuthors(author);
-      return sendJson(res, 200, { ok: true, blocked });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // POST /api/chat/block  { target_author }
-  if (req.method === "POST" && pathname === "/api/chat/block") {
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      const { target_author } = await readJsonBody(req);
-      if (!isValidStr(target_author)) return sendJson(res, 400, { error: "target_author は必須です" });
-      if (target_author === author) return sendJson(res, 400, { error: "自分自身はブロックできません" });
-      await db.blockAuthor(author, target_author);
-      return sendJson(res, 200, { ok: true });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  // POST /api/chat/unblock  { target_author }
-  if (req.method === "POST" && pathname === "/api/chat/unblock") {
-    const author = await requireChatAuth(req, res);
-    if (!author) return;
-    try {
-      const { target_author } = await readJsonBody(req);
-      if (!isValidStr(target_author)) return sendJson(res, 400, { error: "target_author は必須です" });
-      await db.unblockAuthor(author, target_author);
-      return sendJson(res, 200, { ok: true });
-    } catch (e) {
-      return sendJson(res, 500, { error: e.message });
-    }
-  }
-
-  sendJson(res, 404, { error: "not found" });
-}
 
 function httpsRequest(options, body) {
   return new Promise((resolve, reject) => {
@@ -2229,15 +1730,12 @@ class CloudManager {
     console.log("📅 不正いいね検知・不正分いいね自動削除: 10分ごとに実行");
   }
 
-  scheduleChatCleanup() {
-    // DBの容量を圧迫しないよう、古いチャットデータを定期的に削除する（1日ごと）
-    const CHAT_RETENTION_DAYS = 90; // 全体チャット・DMの保存期間
+  scheduleDailyCleanup() {
+    // DBの容量を圧迫しないよう、古くなった各種データを定期的に削除する（1日ごと）
     const DAU_RETENTION_DAYS  = 30; // 営業日ごとの訪問ユーザー記録の保存期間
     const DELETED_LIKES_RETENTION_DAYS = 30; // 自動削除したいいねのバックアップ（復元できる期間）
     setInterval(async () => {
       try {
-        await db.deleteOldChatMessages(CHAT_RETENTION_DAYS);
-        await db.cleanupOldDailyUsage();
         await db.cleanupOldDailyActiveUsers(DAU_RETENTION_DAYS);
         await db.cleanupOldDeletedLikes(DELETED_LIKES_RETENTION_DAYS);
         await db.cleanupOldOnlinePeaks(DAU_RETENTION_DAYS);
@@ -2245,10 +1743,10 @@ class CloudManager {
         await db.cleanupOldBattleRooms(1);
         await db.cleanupOldBattleAuth(1);
       } catch (e) {
-        console.error("チャットデータクリーンアップ失敗:", e);
+        console.error("定期データクリーンアップ失敗:", e);
       }
     }, 24 * 60 * 60 * 1000);
-    console.log(`📅 チャットデータクリーンアップ: 1日ごとに実行（保持期間 ${CHAT_RETENTION_DAYS}日）`);
+    console.log("📅 定期データクリーンアップ: 1日ごとに実行");
   }
 
   scheduleBattleRoomSettle() {
@@ -2313,28 +1811,6 @@ class CloudManager {
     console.log("📅 サーバーバージョン通知(CMD=-10): 5秒ごとに送信");
   }
 
-  scheduleDMPurge() {
-    // 2026/10/20 1:00(JST)を過ぎたら、DM(chat_dm)を全削除する（全体チャットは残す）
-    // 1:00以降に起動した場合も、起動直後に実行される。成功したら以降は実行しない。
-    const DM_PURGE_AT = Date.parse("2026-10-20T01:00:00+09:00");
-    let done = false;
-    let running = false;
-    const timer = setInterval(async () => {
-      if (done || running || Date.now() < DM_PURGE_AT) return;
-      running = true;
-      try {
-        await db.deleteAllDMs();
-        done = true;
-        clearInterval(timer);
-      } catch (e) {
-        console.error("DM全削除失敗（次回再試行します）:", e);
-      } finally {
-        running = false;
-      }
-    }, 60 * 1000);
-    timer.unref();
-    console.log("📅 DM全削除: 2026/10/20 1:00(JST)以降に実行");
-  }
 
   async start() {
     let lastUncaughtMsg = null;
@@ -2366,8 +1842,7 @@ class CloudManager {
     this.scheduleWeeklyReset();
     this.scheduleLikeFraudDetection();
     this.scheduleCourseSelectableJudging();
-    this.scheduleChatCleanup();
-    this.scheduleDMPurge();
+    this.scheduleDailyCleanup();
     this.scheduleBattleRoomSettle();
     this.scheduleServerVersionBroadcast();
 
@@ -2378,17 +1853,6 @@ class CloudManager {
         const html = fs.readFileSync(path.join(__dirname, "manage.html"), "utf8");
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(html);
-        return;
-      }
-
-      // 公開チャットAPI（Basic認証は不要。トークンで各エンドポイント内で認証する）
-      // chat.htmlはGitHub Pages等の別ドメインから呼ばれるためCORSを許可する
-      if (url.pathname.startsWith("/api/chat/")) {
-        res.setHeader("Access-Control-Allow-Origin", "*");
-        res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-        if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
-        await handleChatAPI(req, res);
         return;
       }
 
