@@ -38,11 +38,96 @@
     tr.detail-row table { margin-top: 0.25rem; }
     .empty { color: #64748b; font-size: 0.9rem; margin-top: 1rem; }
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+
+    /* ── リアルタイム受信ログ ── */
+    .pill { display: inline-block; background: #0f172a; border: 1px solid #334155; border-radius: 999px; padding: 0.25rem 0.75rem; font-size: 0.8rem; color: #cbd5e1; white-space: nowrap; }
+    .live-status { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
+    .log-controls { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin: 0.75rem 0; }
+    .log-controls select, .log-controls input[type=text] { width: auto; min-width: 140px; margin: 0; }
+    .log-controls button { margin-top: 0; width: auto; padding: 0.5rem 1rem; }
+    .log-controls label.chk { display: flex; align-items: center; gap: 0.4rem; margin: 0; font-size: 0.85rem; color: #cbd5e1; }
+    .log-controls input[type=checkbox] { width: auto; }
+    .log-wrap { max-height: 620px; overflow: auto; border: 1px solid #334155; border-radius: 8px; }
+    .log-table { margin-top: 0; font-size: 0.82rem; }
+    .log-table th { position: sticky; top: 0; background: #1e293b; z-index: 1; }
+    .log-table td { vertical-align: top; }
+    .log-table tr[hidden] { display: none; }
+    .log-row { cursor: pointer; }
+    .log-row:hover { background: #273449; }
+    .log-row.st-error { background: rgba(127, 29, 29, 0.35); }
+    .log-row.st-warn { background: rgba(120, 53, 15, 0.35); }
+    .log-row.st-disabled { background: rgba(88, 28, 135, 0.3); }
+    .log-row .t { font-family: monospace; white-space: nowrap; color: #94a3b8; }
+    .log-row .args { word-break: break-all; color: #cbd5e1; }
+    .log-row .cmd { font-family: monospace; font-weight: 700; color: #f8fafc; }
+    .badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.75rem; white-space: nowrap; }
+    .b-ok { background: #14532d; color: #86efac; }
+    .b-warn { background: #78350f; color: #fcd34d; }
+    .b-error { background: #7f1d1d; color: #fca5a5; }
+    .b-disabled { background: #581c87; color: #d8b4fe; }
+    .b-processing { background: #1e3a8a; color: #93c5fd; }
+    .b-scratch { background: #78350f; color: #fdba74; }
+    .b-turbowarp { background: #134e4a; color: #5eead4; }
+    @keyframes live-flash { from { background: #3730a3; } to { background: transparent; } }
+    .log-row.flash { animation: live-flash 1.2s ease-out; }
+    .log-detail pre { white-space: pre-wrap; word-break: break-all; font-size: 0.78rem; color: #cbd5e1; margin: 0.35rem 0; }
+    .log-detail .kv { font-size: 0.8rem; color: #94a3b8; }
+    .log-detail .n-warn { color: #fcd34d; }
+    .log-detail .n-error { color: #fca5a5; }
+    #live-online-list { font-family: monospace; font-size: 0.85rem; color: #cbd5e1; padding: 0.5rem 0; word-break: break-all; }
+    details summary { cursor: pointer; font-size: 0.85rem; color: #94a3b8; margin-bottom: 0.5rem; }
   </style>
 </head>
 <body>
   <h1>🛡️ 管理ページ</h1>
   <div class="cards">
+
+    <!-- リアルタイム受信ログ -->
+    <div class="card wide">
+      <h2>📡 リアルタイム受信ログ</h2>
+      <p style="font-size:0.85rem;color:#94a3b8;margin-bottom:0.75rem;">
+        サーバーが受信したリクエストと、その処理結果・返信をリアルタイムで表示します（新しい順）。行をクリックすると詳細が開きます。
+        直近500件までサーバーのメモリに保持され、再起動すると消えます。暗号化パスワード(CMD=52/54)の中身と、返信データの中身は表示しません。
+      </p>
+      <div class="live-status">
+        <span class="pill" id="live-conn">⚪ 未接続</span>
+        <span class="pill" id="live-scratch">Scratch: -</span>
+        <span class="pill" id="live-tw">TurboWarp: -</span>
+        <span class="pill" id="live-queue">キュー: -</span>
+        <span class="pill" id="live-online">オンライン: -</span>
+        <span class="pill" id="live-rate">直近1分: 0件</span>
+        <span class="pill" id="live-total">受信総数: -</span>
+        <span class="pill" id="live-uptime">稼働: -</span>
+      </div>
+      <details>
+        <summary>オンラインユーザー名一覧（直近5分）</summary>
+        <div id="live-online-list">（未取得）</div>
+      </details>
+      <div class="log-controls">
+        <select id="live-f-cmd"><option value="">CMD: すべて</option></select>
+        <input id="live-f-user" type="text" placeholder="ユーザー名で絞り込み">
+        <select id="live-f-status">
+          <option value="">状態: すべて</option>
+          <option value="problem">要確認（警告・エラー・使用不可）</option>
+          <option value="error">エラーのみ</option>
+          <option value="processing">処理中のみ</option>
+        </select>
+        <label class="chk"><input type="checkbox" id="live-f-hidechunk"> 投稿チャンクを隠す</label>
+        <button class="btn-neutral" id="live-pause-btn">⏸ 一時停止</button>
+        <button class="btn-neutral" id="live-clear-btn">表示をクリア</button>
+        <button class="btn-ok" id="live-connect-btn">接続</button>
+      </div>
+      <div id="live-msg" class="msg"></div>
+      <div class="log-wrap">
+        <table class="log-table">
+          <thead>
+            <tr><th>時刻</th><th>経路</th><th>CMD</th><th>ユーザー名</th><th>内容</th><th>状態</th><th>処理時間</th><th>返信</th></tr>
+          </thead>
+          <tbody id="live-tbody"></tbody>
+        </table>
+      </div>
+      <div id="live-empty" class="empty">まだ受信がありません</div>
+    </div>
 
     <!-- コース削除 -->
     <div class="card">
@@ -808,6 +893,333 @@
       }
       detail.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
+
+    // ── リアルタイム受信ログ ──
+    // GET /api/request-stream（Server-Sent Events）を fetch のストリームで読む（EventSourceは認証ヘッダを付けられないため）
+    const LIVE_MAX_ROWS = 300;
+    const live = {
+      entries: new Map(),   // id -> entry
+      rows: new Map(),      // id -> <tr>
+      order: [],            // 表示中のid（古い順）
+      expanded: new Set(),  // 詳細を開いているid
+      lastId: 0,
+      session: null,
+      paused: false,
+      pending: [],
+      cmdsSeen: new Set(),
+      abort: null,
+      want: true,
+      retryTimer: null,
+    };
+
+    function liveEnsureAuth() {
+      let auth = getAuth();
+      if (!auth) {
+        const pass = prompt("管理パスワードを入力してください:");
+        if (!pass) return null;
+        sessionStorage.setItem("admin_pass", pass);
+        auth = "Basic " + btoa("admin:" + pass);
+      }
+      return auth;
+    }
+
+    function liveSetConn(kind, text) {
+      const el = document.getElementById("live-conn");
+      const icon = { on: "🟢", connecting: "🟡", retry: "🟠", off: "🔴" }[kind] || "⚪";
+      el.textContent = `${icon} ${text}`;
+    }
+
+    function liveStart() {
+      live.want = true;
+      if (live.abort) return;
+      clearTimeout(live.retryTimer);
+      liveConnect();
+    }
+
+    // 再接続時は、まだ「処理中」のままの行も更新できるよう、その手前のIDから受け取り直す
+    function liveSinceId() {
+      let since = live.lastId;
+      for (const [id, e] of live.entries) if (e.status === "processing") since = Math.min(since, id - 1);
+      return since;
+    }
+
+    async function liveConnect() {
+      const auth = liveEnsureAuth();
+      if (!auth) { liveSetConn("off", "未接続（パスワード未入力）"); return; }
+      const ac = new AbortController();
+      live.abort = ac;
+      liveSetConn("connecting", "接続中…");
+      try {
+        const url = `/api/request-stream?since=${liveSinceId()}&session=${encodeURIComponent(live.session || "")}`;
+        const res = await fetch(url, { headers: { "Authorization": auth }, signal: ac.signal, cache: "no-store" });
+        if (res.status === 401) {
+          sessionStorage.removeItem("admin_pass");
+          live.want = false;
+          liveSetConn("off", "認証失敗（「接続」で再入力）");
+          return;
+        }
+        if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+        liveSetConn("on", "接続中（リアルタイム）");
+        document.getElementById("live-msg").className = "msg";
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf("\n\n")) >= 0) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const data = block.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trim()).join("");
+            if (!data) continue;
+            try { liveHandle(JSON.parse(data)); } catch (e) { console.warn("ログ解析失敗:", e); }
+          }
+        }
+      } catch (e) {
+        if (e.name === "AbortError") return;
+      } finally {
+        if (live.abort === ac) live.abort = null;
+      }
+      if (live.want) {
+        liveSetConn("retry", "切断されました。再接続します…");
+        live.retryTimer = setTimeout(liveStart, 3000);
+      } else {
+        liveSetConn("off", "未接続");
+      }
+    }
+
+    function liveHandle(ev) {
+      if (ev.t === "status") { liveRenderStatus(ev.s); return; }
+      if (live.paused) {
+        live.pending.push(ev);
+        if (live.pending.length > 2000) live.pending.splice(0, live.pending.length - 2000);
+        document.getElementById("live-pause-btn").textContent = `▶ 再開（未表示 ${live.pending.length}件）`;
+        return;
+      }
+      liveApply(ev);
+    }
+
+    function liveApply(ev) {
+      if (ev.t === "hello") {
+        if (live.session && live.session !== ev.session) liveReset(true); // サーバーが再起動した
+        live.session = ev.session;
+        for (const e of ev.entries) liveUpsert(e, false);
+      } else if (ev.t === "add") {
+        liveUpsert(ev.e, true);
+      } else if (ev.t === "update") {
+        liveUpsert(ev.e, false);
+      }
+    }
+
+    function liveReset(resetId) {
+      live.entries.clear(); live.rows.clear(); live.order = []; live.expanded.clear();
+      document.getElementById("live-tbody").innerHTML = "";
+      if (resetId) live.lastId = 0;
+      liveUpdateEmpty();
+    }
+
+    const LIVE_STATUS_LABELS = { processing: "処理中", ok: "OK", warn: "警告", error: "エラー", disabled: "使用不可" };
+
+    function liveFmtTime(ts) {
+      const d = new Date(ts);
+      const p = (n, w = 2) => String(n).padStart(w, "0");
+      return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+    }
+
+    function liveRowHtml(e) {
+      const ms = e.ms === null ? "…" : e.ms + "ms";
+      const replies = e.replies.length
+        ? e.replies.map(r => `${escapeHtml(r.label)}(${r.cmd})${r.count > 1 ? "×" + r.count : ""}`).join(" → ")
+        : `<span style="color:#64748b;">なし</span>`;
+      return `
+        <td class="t">${liveFmtTime(e.ts)}</td>
+        <td><span class="badge b-${escapeHtml(e.source)}">${escapeHtml(e.source)}</span></td>
+        <td><span class="cmd">${e.cmd}</span> <span style="color:#94a3b8;">${escapeHtml(e.cmdName)}</span></td>
+        <td>${e.username ? escapeHtml(e.username) : `<span style="color:#64748b;">-</span>`}</td>
+        <td class="args">${escapeHtml(e.args || "")}</td>
+        <td><span class="badge b-${e.status}">${LIVE_STATUS_LABELS[e.status] || escapeHtml(e.status)}</span></td>
+        <td style="white-space:nowrap;">${ms}</td>
+        <td>${replies}</td>`;
+    }
+
+    function liveDetailHtml(e) {
+      const notes = e.notes.length
+        ? e.notes.map(n => `<div class="n-${n.level}">${n.level === "error" ? "❌" : n.level === "warn" ? "⚠️" : "・"} ${escapeHtml(n.text)}</div>`).join("")
+        : `<span style="color:#64748b;">処理中のログ出力はありません</span>`;
+      const repliesDetail = e.replies.length
+        ? e.replies.map(r => `${escapeHtml(r.label)}(${r.cmd}) ${r.count}回 / 計${r.len}文字`).join("<br>")
+        : "返信なし";
+      return `
+        <div class="kv">#${e.id} ／ 変数: ${escapeHtml(e.varName)} ／ userId: ${escapeHtml(e.userId)} ／ キュー待ち: ${e.queueMs}ms ／ 処理: ${e.ms === null ? "処理中" : e.ms + "ms"} ／ データ長: ${e.rawLen}文字</div>
+        <div class="kv" style="margin-top:0.5rem;">リクエスト生データ（先頭160文字）</div>
+        <pre>${e.raw === null ? "（パスワードを含むため非表示）" : escapeHtml(e.raw)}</pre>
+        <div class="kv">返信（内容は非表示）</div>
+        <pre>${repliesDetail}</pre>
+        ${e.error ? `<div class="n-error">例外: ${escapeHtml(e.error)}</div>` : ""}
+        <div class="kv">処理中のログ</div>
+        <pre>${notes}</pre>`;
+    }
+
+    function livePasses(e) {
+      const cmdF = document.getElementById("live-f-cmd").value;
+      const userF = document.getElementById("live-f-user").value.trim().toLowerCase();
+      const statusF = document.getElementById("live-f-status").value;
+      const hideChunk = document.getElementById("live-f-hidechunk").checked;
+      if (cmdF !== "" && String(e.cmd) !== cmdF) return false;
+      if (userF && !(e.username || "").toLowerCase().includes(userF)) return false;
+      if (statusF === "problem" && !["warn", "error", "disabled"].includes(e.status)) return false;
+      if (statusF && statusF !== "problem" && e.status !== statusF) return false;
+      if (hideChunk && e.chunk) return false;
+      return true;
+    }
+
+    function liveApplyFilterToRow(id) {
+      const tr = live.rows.get(id);
+      const e = live.entries.get(id);
+      if (!tr || !e) return;
+      const hide = !livePasses(e);
+      tr.hidden = hide;
+      const d = tr.nextElementSibling;
+      if (d && d.classList.contains("log-detail")) d.hidden = hide;
+    }
+
+    function liveApplyFilters() {
+      for (const id of live.rows.keys()) liveApplyFilterToRow(id);
+    }
+
+    function liveNoteCmd(e) {
+      if (live.cmdsSeen.has(e.cmd)) return;
+      live.cmdsSeen.add(e.cmd);
+      const sel = document.getElementById("live-f-cmd");
+      const opt = document.createElement("option");
+      opt.value = String(e.cmd);
+      opt.textContent = `CMD=${e.cmd} ${e.cmdName}`;
+      // CMD番号の昇順で挿入
+      const options = Array.from(sel.options).slice(1);
+      const after = options.find(o => parseInt(o.value, 10) > e.cmd);
+      if (after) sel.insertBefore(opt, after); else sel.appendChild(opt);
+    }
+
+    function liveUpsert(e, isNew) {
+      live.entries.set(e.id, e);
+      if (e.id > live.lastId) live.lastId = e.id;
+      liveNoteCmd(e);
+      const tbody = document.getElementById("live-tbody");
+
+      let tr = live.rows.get(e.id);
+      if (tr) {
+        tr.className = "log-row st-" + e.status;
+        tr.innerHTML = liveRowHtml(e);
+        const d = tr.nextElementSibling;
+        if (d && d.classList.contains("log-detail")) d.firstElementChild.innerHTML = liveDetailHtml(e);
+        liveApplyFilterToRow(e.id);
+        return;
+      }
+      // 既に画面から消えた古い行の更新は無視する
+      if (live.order.length && e.id < live.order[live.order.length - 1]) return;
+
+      tr = document.createElement("tr");
+      tr.dataset.id = e.id;
+      tr.className = "log-row st-" + e.status + (isNew ? " flash" : "");
+      tr.innerHTML = liveRowHtml(e);
+      tr.addEventListener("click", () => liveToggleDetail(e.id));
+      tbody.insertBefore(tr, tbody.firstChild);
+      live.rows.set(e.id, tr);
+      live.order.push(e.id);
+      liveApplyFilterToRow(e.id);
+
+      while (live.order.length > LIVE_MAX_ROWS) {
+        const oldId = live.order.shift();
+        const oldTr = live.rows.get(oldId);
+        if (oldTr) {
+          const d = oldTr.nextElementSibling;
+          if (d && d.classList.contains("log-detail")) d.remove();
+          oldTr.remove();
+        }
+        live.rows.delete(oldId); live.entries.delete(oldId); live.expanded.delete(oldId);
+      }
+      liveUpdateEmpty();
+    }
+
+    function liveToggleDetail(id) {
+      const tr = live.rows.get(id);
+      const e = live.entries.get(id);
+      if (!tr || !e) return;
+      const next = tr.nextElementSibling;
+      if (next && next.classList.contains("log-detail")) {
+        next.remove();
+        live.expanded.delete(id);
+        return;
+      }
+      const d = document.createElement("tr");
+      d.className = "detail-row log-detail";
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.innerHTML = liveDetailHtml(e);
+      d.appendChild(td);
+      tr.after(d);
+      live.expanded.add(id);
+    }
+
+    function liveUpdateEmpty() {
+      document.getElementById("live-empty").style.display = live.rows.size ? "none" : "block";
+    }
+
+    function liveFmtUptime(sec) {
+      sec = Math.floor(sec);
+      const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+      return (d ? d + "日" : "") + (h || d ? h + "時間" : "") + m + "分";
+    }
+
+    function liveRenderStatus(s) {
+      const dot = v => v === "connected" ? "🟢" : "🔴";
+      document.getElementById("live-scratch").textContent = `Scratch: ${dot(s.scratch)}`;
+      document.getElementById("live-tw").textContent = `TurboWarp: ${dot(s.turbowarp)}`;
+      document.getElementById("live-queue").textContent = `キュー: ${s.queue}`;
+      document.getElementById("live-online").textContent = `オンライン: ${s.onlineUsers}人`;
+      document.getElementById("live-total").textContent = `受信総数: ${s.total}（起動後）`;
+      document.getElementById("live-uptime").textContent = `稼働: ${liveFmtUptime(s.uptime)}`;
+      document.getElementById("live-online-list").textContent =
+        s.onlineUsernames && s.onlineUsernames.length ? s.onlineUsernames.join(", ") : "（なし）";
+    }
+
+    // 直近1分の受信件数（画面に保持している分から数える）
+    setInterval(() => {
+      const since = Date.now() - 60000;
+      let n = 0;
+      for (const e of live.entries.values()) if (e.ts >= since) n++;
+      document.getElementById("live-rate").textContent = `直近1分: ${n}件`;
+    }, 1000);
+
+    document.getElementById("live-f-cmd").addEventListener("change", liveApplyFilters);
+    document.getElementById("live-f-user").addEventListener("input", liveApplyFilters);
+    document.getElementById("live-f-status").addEventListener("change", liveApplyFilters);
+    document.getElementById("live-f-hidechunk").addEventListener("change", liveApplyFilters);
+
+    document.getElementById("live-pause-btn").addEventListener("click", () => {
+      const btn = document.getElementById("live-pause-btn");
+      live.paused = !live.paused;
+      if (live.paused) {
+        btn.textContent = "▶ 再開";
+      } else {
+        const pend = live.pending;
+        live.pending = [];
+        for (const ev of pend) liveApply(ev);
+        btn.textContent = "⏸ 一時停止";
+      }
+    });
+
+    document.getElementById("live-clear-btn").addEventListener("click", () => liveReset(false));
+
+    document.getElementById("live-connect-btn").addEventListener("click", () => {
+      if (live.abort) { live.abort.abort(); live.abort = null; } // 手動で接続し直す
+      liveStart();
+    });
+
+    liveStart();
   </script>
 </body>
 </html>

@@ -9,6 +9,8 @@ const https     = require("https");
 const http      = require("http");
 const fs        = require("fs");
 const path      = require("path");
+const util      = require("util");
+const { AsyncLocalStorage } = require("async_hooks");
 
 const db = require("./database");
 const pwcrypt = require("./pwcrypt");
@@ -97,6 +99,186 @@ const KNOWN_CMDS = Object.fromEntries(
 const SEND_INTERVAL = 120;
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function randomCloud(pool = CLOUD_VARS_SERVER) { return pool[Math.floor(Math.random() * pool.length)]; }
+
+// ── リアルタイム受信ログ（管理ページ /manage の「リアルタイム受信ログ」用）──
+// 受信したリクエスト（request1/2 と、cloud変数経由の投稿）を直近 REQUEST_LOG_MAX 件だけメモリに保持し、
+// 管理ページへ Server-Sent Events (GET /api/request-stream) で即時に流す。DBには保存しない（再起動で消える）。
+// ※暗号化パスワード(CMD=52/54)の中身と、サーバーが返す返信の中身(ノンスなど)はログに載せない。
+const REQUEST_LOG_MAX = 500;
+const requestLog = [];
+let requestLogSeq = 0;
+const logStreams = new Set();
+const LOG_SESSION = String(Date.now());          // サーバー起動ごとに変わる（再起動するとIDが1から振り直されるため）
+const reqContext = new AsyncLocalStorage();      // 処理中のログエントリ（console出力をそのリクエストのメモとして拾う）
+let getServerStatus = () => ({});                // start() で差し替える
+
+const CMD_NAME_BY_CODE = {};
+for (const [n, c] of Object.entries(CMD)) if (!(c in CMD_NAME_BY_CODE)) CMD_NAME_BY_CODE[c] = n;
+const REPLY_LABELS = {
+  100: "UPLOAD_OK", 101: "UPLOAD_FAIL", 102: "UPLOAD_DUPLICATE", 103: "UPLOAD_BANNED", 105: "UPLOAD_LIMIT",
+  200: "LIKE_ALREADY", 201: "LIKE_OK", 202: "LIKE_RATE_LIMIT",
+  300: "NOT_FOUND", 405: "BANNED", 407: "INVALID", 500: "NO_NOTIFICATION",
+};
+function logCmdLabel(code) { return CMD_NAME_BY_CODE[code] || REPLY_LABELS[code] || "UNKNOWN"; }
+
+// 処理中に出た console.log/warn/error を、そのリクエストのメモとして記録する
+for (const level of ["log", "warn", "error"]) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) => {
+    const entry = reqContext.getStore();
+    if (entry && entry.notes.length < 30) {
+      let text = util.format(...args);
+      if (text.length > 400) text = text.slice(0, 400) + "…";
+      entry.notes.push({ level, text });
+    }
+    orig(...args);
+  };
+}
+
+function publishLog(payloadObj) {
+  if (!logStreams.size) return;
+  const chunk = `data: ${JSON.stringify(payloadObj)}\n\n`;
+  for (const res of logStreams) {
+    try { res.write(chunk); } catch (_) { logStreams.delete(res); }
+  }
+}
+
+// リクエストの引数部分（username の後ろ）を人が読める文字列にする。解析できなければ読めたところまで。
+function describeRequestArgs(cmd, s, pos) {
+  const parts = [];
+  let chunk = false;
+  const alpha = () => { const r = decodeAlphabet(s, pos); pos = r.next; return r.value; };
+  const len   = () => { const r = decodeLen(s, pos);      pos = r.next; return r.value; };
+  const secret = () => {
+    const c = alpha();
+    return pwcrypt.isCipherFormat(c) ? "PW=(暗号化済み・非表示)" : "PW=⚠暗号化されていない疑い(非表示)";
+  };
+  try {
+    switch (cmd) {
+      case CMD.UPLOAD: {
+        const total = len();
+        const seq = len();
+        if (seq === 0) {
+          const t = decodeText(s, pos); pos = t.next;
+          parts.push(`最終パケット(${total}分割)`, `title=${t.value}`, `author=${alpha()}`);
+        } else {
+          chunk = true;
+          parts.push(`チャンク ${seq}/${total}`);
+        }
+        break;
+      }
+      case CMD.DELETE_COURSE: case CMD.SEARCH_ID: case CMD.LIKE: case CMD.PLAY:
+      case CMD.ATTEMPT: case CMD.CLEAR: case CMD.GET_COURSE:
+        parts.push(`courseId=${alpha()}`); break;
+      case CMD.RANDOM: case CMD.WEEKLY: case CMD.ALL_TIME: case CMD.NEW_ARRIVAL: case CMD.RECOMMENDED:
+      case CMD.MAKER_RANK_WEEK: case CMD.MAKER_RANK_ALL: case CMD.OFFICIAL_MAKER:
+      case CMD.BATTLE_RANK_WEEK: case CMD.BATTLE_RANK_ALL:
+        parts.push(`limit=${len()}`); break;
+      case CMD.SEARCH_AUTHOR:
+        parts.push(`author=${alpha()}`); parts.push(`limit=${len()}`); break;
+      case CMD.MAKER_INFO: case CMD.GET_ONLINE_MAKER_INFO: case CMD.REGISTER_CHECK_AUTHOR:
+      case CMD.REGISTER_STATUS: case CMD.USER_AUTH:
+        parts.push(`author=${alpha()}`); break;
+      case CMD.REGISTER_CHECK_USERNAME:
+        parts.push(`author=${alpha()}`); parts.push(`username=${alpha()}`); break;
+      case CMD.REGISTER_SUBMIT:
+        parts.push(`author=${alpha()}`); parts.push(secret());
+        parts.push(`種別=${len() === 0 ? "本登録" : "仮登録"}`); break;
+      case CMD.REGISTER_LOGIN:
+        parts.push(`author=${alpha()}`); parts.push(secret()); break;
+      case CMD.GET_COURSEDATA_INDIVIDUAL:
+        parts.push(`room=${len()}`); break;
+      case CMD.START_COURSE_LOADING: {
+        parts.push(`room=${len()}`);
+        const count = len();
+        const names = [];
+        for (let i = 0; i < count && i < 20; i++) names.push(alpha());
+        parts.push(`参加者(${count})=[${names.join(", ")}]`);
+        break;
+      }
+      case CMD.BATTLE_RESULT: {
+        parts.push(`room=${len()}`);
+        const results = [];
+        while (pos < s.length && results.length < 20) {
+          const before = pos;
+          const name = alpha();
+          const time = len();
+          results.push(`${name}:${time}`);
+          if (pos <= before) break;
+        }
+        parts.push(`結果=[${results.join(", ")}]`);
+        break;
+      }
+      default: break; // GET_NONCE / GET_NOTIFY / GET_STATS / GET_ANNOUNCEMENT / BAN_USERNAME など（引数なし）
+    }
+  } catch (_) {
+    parts.push("(引数を解析できません)");
+  }
+  return { args: parts.join("  "), chunk };
+}
+
+function beginRequestLog({ s, name, userId, cmd, pos, meta }) {
+  let username = null, args = "", chunk = false;
+  try {
+    const { value, next } = decodeAlphabet(s, pos);
+    if (isValidStr(value)) {
+      username = value;
+      ({ args, chunk } = describeRequestArgs(cmd, s, next));
+    }
+  } catch (_) {}
+  const now = Date.now();
+  const hideRaw = cmd === CMD.REGISTER_SUBMIT || cmd === CMD.REGISTER_LOGIN; // 暗号化パスワードを含むため生データは載せない
+  const entry = {
+    id: ++requestLogSeq,
+    ts: meta.receivedAt || now,
+    source: meta.source || "?",
+    varName: name,
+    userId,
+    cmd,
+    cmdName: logCmdLabel(cmd),
+    username,
+    args,
+    chunk,
+    rawLen: s.length,
+    raw: hideRaw ? null : s.slice(0, 160),
+    status: "processing",
+    queueMs: now - (meta.receivedAt || now),
+    ms: null,
+    replies: [],
+    notes: [],
+    error: null,
+    disabled: false,
+    _startedAt: now,
+  };
+  requestLog.push(entry);
+  if (requestLog.length > REQUEST_LOG_MAX) requestLog.splice(0, requestLog.length - REQUEST_LOG_MAX);
+  publishLog({ t: "add", e: entry });
+  return entry;
+}
+
+function finishRequestLog(entry) {
+  entry.ms = Date.now() - entry._startedAt;
+  if (entry.error || entry.notes.some(n => n.level === "error")) entry.status = "error";
+  else if (entry.disabled) entry.status = "disabled";
+  else if (entry.notes.some(n => n.level === "warn")) entry.status = "warn";
+  else entry.status = "ok";
+  publishLog({ t: "update", e: entry });
+}
+
+// サーバーが返信したクラウド変数への書き込みを、そのリクエストの返信として記録する（内容は載せず、CMDコードと長さだけ）
+function wrapSetterForLog(entry, setter) {
+  return (name, value) => {
+    try {
+      const v = String(value);
+      const { next } = decodeLenLen(v, 0);
+      const { value: rc } = decodeLen(v, next);
+      const last = entry.replies[entry.replies.length - 1];
+      if (last && last.cmd === rc) { last.count++; last.len += v.length; }
+      else entry.replies.push({ cmd: rc, label: logCmdLabel(rc), count: 1, len: v.length });
+    } catch (_) {}
+    return setter(name, value);
+  };
+}
 
 // ── パスワード暗号化用ノンス（CMD=55で発行 → CMD=52/54で1回だけ使える）──
 // ユーザー名ごとに1つ。再発行すると前のノンスは無効になる。
@@ -610,6 +792,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
       return;
     }
     await db.recordAuthentication(author);
+    console.log(`🔐 [battle] CMD=87 認証: 職人「${author}」（送信者=${username}）を認証済みにしました`);
     await sendCloud(setter, randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(CMD.USER_AUTH));
     return;
   }
@@ -979,9 +1162,10 @@ async function isBypassUser(s, pos) {
   }
 }
 
-async function onMessage(name, value, setter, getOnlineUsers) {
+async function onMessage(name, value, setter, getOnlineUsers, meta = {}) {
   const s = String(value);
   if (!s || s.length < 3) return;
+  let entry = null;
   try {
     const { userId, next: p0 } = parseUserId(s, 0);
     const { cmd, next: p1 }    = parseCmd(s, p0);
@@ -989,16 +1173,26 @@ async function onMessage(name, value, setter, getOnlineUsers) {
     if (!isUpload && !REQUEST_VARS.includes(name)) return;
     if (!userId || isNaN(parseInt(userId))) return;
 
-    // 使用不可CMDでも、特別ユーザー名(メンテナンス用)からのリクエストは通す
-    if (await db.isCmdDisabled(cmd) && !(await isBypassUser(s, p1))) {
-      await replyCmdDisabled(s, p1, cmd, userId, setter);
-      return;
-    }
+    // 管理ページのリアルタイム受信ログに載せる（ここを通ったものだけ＝実際に処理するリクエスト）
+    entry = beginRequestLog({ s, name, userId, cmd, pos: p1, meta });
+    const loggedSetter = wrapSetterForLog(entry, setter);
 
-    if (isUpload) await handleUploadChunk(s, setter);
-    else          await handleRequest(s, setter, getOnlineUsers);
+    await reqContext.run(entry, async () => {
+      // 使用不可CMDでも、特別ユーザー名(メンテナンス用)からのリクエストは通す
+      if (await db.isCmdDisabled(cmd) && !(await isBypassUser(s, p1))) {
+        entry.disabled = true;
+        await replyCmdDisabled(s, p1, cmd, userId, loggedSetter);
+        return;
+      }
+
+      if (isUpload) await handleUploadChunk(s, loggedSetter);
+      else          await handleRequest(s, loggedSetter, getOnlineUsers);
+    });
   } catch (e) {
+    if (entry) entry.error = e.message;
     console.error(`❌ メッセージ処理エラー (${name}):`, e.message);
+  } finally {
+    if (entry) finishRequestLog(entry);
   }
 }
 
@@ -1019,6 +1213,30 @@ async function handleManageAPI(req, res) {
 
   const url = new URL(req.url, `http://localhost`);
   const pathname = url.pathname;
+
+  // GET /api/request-stream?since=ID&session=S (リアルタイム受信ログ。Server-Sent Events)
+  //   接続直後に直近のログ(hello)を送り、以降は新しい受信(add)・処理結果(update)・サーバー状態(status, 2秒おき)を送り続ける。
+  if (req.method === "GET" && pathname === "/api/request-stream") {
+    let since = parseInt(url.searchParams.get("since") || "0", 10) || 0;
+    if (url.searchParams.get("session") !== LOG_SESSION) since = 0; // サーバー再起動後はIDが振り直されるので全件送る
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.write("retry: 3000\n\n");
+    const backlog = requestLog.filter(e => e.id > since).slice(-200);
+    res.write(`data: ${JSON.stringify({ t: "hello", session: LOG_SESSION, entries: backlog })}\n\n`);
+    const sendStatus = () => {
+      try { res.write(`data: ${JSON.stringify({ t: "status", s: getServerStatus() })}\n\n`); } catch (_) {}
+    };
+    sendStatus();
+    const timer = setInterval(sendStatus, 2000); // 状態表示と、プロキシに切られないための定期送信を兼ねる
+    logStreams.add(res);
+    req.on("close", () => { clearInterval(timer); logStreams.delete(res); });
+    return;
+  }
 
   if (req.method === "POST" && pathname === "/api/delete-course") {
     let body = "";
@@ -1520,17 +1738,17 @@ class CloudManager {
     return Array.from(this.recentUsers.keys());
   }
 
-  enqueue(name, value, setter) {
-    this.queue.push({ name, value, setter });
+  enqueue(name, value, setter, source) {
+    this.queue.push({ name, value, setter, source, receivedAt: Date.now() });
     if (!this.processing) this.processQueue();
   }
 
   async processQueue() {
     this.processing = true;
     while (this.queue.length > 0) {
-      const { name, value, setter } = this.queue.shift();
+      const { name, value, setter, source, receivedAt } = this.queue.shift();
       this.trackUser(String(value));
-      await onMessage(name, value, setter, () => this.getOnlineUsers());
+      await onMessage(name, value, setter, () => this.getOnlineUsers(), { source, receivedAt });
     }
     this.processing = false;
   }
@@ -1581,7 +1799,7 @@ class CloudManager {
               if (!line) continue;
               const data = JSON.parse(line);
               if (data.method === "set" && [...REQUEST_VARS, ...CLOUD_VARS].includes(data.name)) {
-                this.enqueue(data.name, data.value, setter);
+                this.enqueue(data.name, data.value, setter, "scratch");
               }
             }
           } catch (e) { console.warn("⚠️ Scratch メッセージ解析失敗:", e.message); }
@@ -1639,7 +1857,7 @@ class CloudManager {
             if (!line) continue;
             const data = JSON.parse(line);
             if (data.method === "set" && [...REQUEST_VARS, ...CLOUD_VARS].includes(data.name)) {
-              this.enqueue(data.name, data.value, setter);
+              this.enqueue(data.name, data.value, setter, "turbowarp");
             }
           }
         } catch (e) { console.warn("⚠️ TW メッセージ解析失敗:", e.message); }
@@ -1844,6 +2062,16 @@ class CloudManager {
     this.scheduleDailyCleanup();
     this.scheduleBattleRoomSettle();
     this.scheduleServerVersionBroadcast();
+
+    getServerStatus = () => ({
+      scratch:   this.scratch.conn?.readyState === WebSocket.OPEN ? "connected" : "disconnected",
+      turbowarp: this.turbowarp.conn?.readyState === WebSocket.OPEN ? "connected" : "disconnected",
+      queue:     this.queue.length,
+      onlineUsers: this.getOnlineUsers(),
+      onlineUsernames: this.getOnlineUsernames(),
+      uptime:    process.uptime(),
+      total:     requestLogSeq, // 起動後にログへ記録したリクエスト数
+    });
 
     const server = http.createServer(async (req, res) => {
       const url = new URL(req.url, `http://localhost`);
