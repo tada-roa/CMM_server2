@@ -206,6 +206,20 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_deleted_likes_incident ON deleted_likes(incident_id);
     CREATE INDEX IF NOT EXISTS idx_deleted_likes_deleted_at ON deleted_likes(deleted_at);
 
+    -- 「職人のいいねを全てリセット」で0に戻した、コースごとのいいね数のうち、likesテーブルに行がなかった分
+    -- （likesは約7日分しか保持されないため、それより古いいいね数）。検知履歴の「すべて復元」で、このぶんも戻す
+    CREATE TABLE IF NOT EXISTS deleted_like_counts (
+      id          SERIAL  PRIMARY KEY,
+      incident_id INT     NOT NULL,
+      course_id   TEXT    NOT NULL,
+      base_count  INT     NOT NULL,
+      deleted_at  BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT,
+      restored    BOOLEAN NOT NULL DEFAULT FALSE,
+      restored_at BIGINT
+    );
+    CREATE INDEX IF NOT EXISTS idx_deleted_like_counts_incident ON deleted_like_counts(incident_id);
+    CREATE INDEX IF NOT EXISTS idx_deleted_like_counts_deleted_at ON deleted_like_counts(deleted_at);
+
     -- 管理ページで設定する「使用不可CMD」
     CREATE TABLE IF NOT EXISTS disabled_cmds (
       cmd        INT     PRIMARY KEY,
@@ -1035,7 +1049,9 @@ async function listLikeFraudIncidents(limit = 100) {
   const { rows } = await pool.query(
     `SELECT i.id, i.course_id, i.author, i.removed_count, i.action, i.disposable_ratio, i.prior_incident_count, i.ban_days, i.detected_at,
             (SELECT COUNT(*) FROM deleted_likes d WHERE d.incident_id = i.id)                  AS backup_count,
-            (SELECT COUNT(*) FROM deleted_likes d WHERE d.incident_id = i.id AND d.restored)   AS restored_count
+            (SELECT COUNT(*) FROM deleted_likes d WHERE d.incident_id = i.id AND d.restored)   AS restored_count,
+            (SELECT COUNT(*) FROM deleted_like_counts s WHERE s.incident_id = i.id)            AS base_backup_count,
+            (SELECT COUNT(*) FROM deleted_like_counts s WHERE s.incident_id = i.id AND s.restored) AS base_restored_count
      FROM like_fraud_incidents i ORDER BY i.detected_at DESC LIMIT $1`,
     [limit]
   );
@@ -1876,8 +1892,39 @@ async function restoreDeletedLikes(incidentId, username = null) {
         [restorable.map(r => r.id)]
       );
     }
+
+    // 「職人のいいねを全てリセット」の履歴なら、likesテーブルに行がなかった古いいいね数(基礎分)も戻す。
+    // 基礎分はユーザー名に紐付かないため、ユーザー名を指定した復元では戻さず、「すべて復元」のときだけ戻す。
+    let baseRestored = 0;
+    if (username === null) {
+      const { rows: snaps } = await client.query(
+        `SELECT s.id, s.course_id, s.base_count,
+                EXISTS (SELECT 1 FROM courses c WHERE c.id = s.course_id) AS course_exists
+         FROM deleted_like_counts s
+         WHERE s.incident_id = $1 AND NOT s.restored
+         FOR UPDATE OF s`,
+        [incidentId]
+      );
+      const okSnaps = snaps.filter(r => r.course_exists);
+      if (okSnaps.length > 0) {
+        await client.query(
+          `UPDATE courses c
+           SET like_count = c.like_count + d.n
+           FROM (SELECT unnest($1::text[]) AS id, unnest($2::int[]) AS n) d
+           WHERE c.id = d.id`,
+          [okSnaps.map(r => r.course_id), okSnaps.map(r => r.base_count)]
+        );
+        await client.query(
+          "UPDATE deleted_like_counts SET restored = TRUE, restored_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE id = ANY($1::int[])",
+          [okSnaps.map(r => r.id)]
+        );
+        baseRestored = okSnaps.reduce((sum, r) => sum + r.base_count, 0);
+      }
+    }
+
     await client.query("COMMIT");
     return {
+      base_restored_count: baseRestored,                          // 古いいいね数(基礎分)として戻した数
       restored_count: insertedCount,                              // 実際に戻したいいね数
       already_exists_count: restorable.length - insertedCount,    // 既に同じいいねがあったため戻さなかった数
       missing_course_count: rows.length - restorable.length,      // コースが削除済みで戻せなかった数
@@ -1890,9 +1937,114 @@ async function restoreDeletedLikes(incidentId, username = null) {
   }
 }
 
+
+// ─────────────────────────────────────────────
+// 職人のいいねを全てリセット（管理ページの手動操作）
+// その職人の全コースの like_count を0にし、likesテーブルのいいねも全て削除する（復元済みの保護いいねも含む）。
+// 削除したいいねは deleted_likes にバックアップし、検知履歴(like_fraud_incidents, action='manual_reset')に紐付けるので、
+// 管理ページの「不正いいね自動検知履歴」から復元できる（バックアップ保持期間は他の自動削除と同じ）。
+// likesは約7日分しか保持されないため、like_count のうち likes に行がなかった分は deleted_like_counts に
+// コースごとの数で保存し、「すべて復元」のときに like_count へ足し戻す。
+// ※常習犯エスカレーション(countAutoPurgeIncidentDays / countRecentFraudIncidents)の対象外のactionなので、
+//   手動リセットが繰り返し検知の回数に数えられることはない。
+// ─────────────────────────────────────────────
+const MANUAL_RESET_ACTION = "manual_reset";
+const MANUAL_RESET_COURSE_LABEL = "(職人単位)";
+
+/**
+ * dryRun=true のときは件数だけ返し、何も変更しない。
+ * 戻り値: { author, dry_run, course_count, courses_with_likes, like_rows, total_like_count, incident_id }
+ *   like_rows = likesテーブルから削除する行数 / total_like_count = リセットする表示いいね数の合計
+ */
+async function resetAuthorLikes(author, dryRun = false) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: courses } = await client.query(
+      "SELECT id, like_count FROM courses WHERE author = $1 FOR UPDATE", [author]
+    );
+    const { rows: likes } = await client.query(
+      "SELECT l.id, l.course_id FROM likes l JOIN courses c ON c.id = l.course_id WHERE c.author = $1", [author]
+    );
+    const likeCountOf = c => parseInt(c.like_count, 10) || 0;
+    const totalLikeCount = courses.reduce((sum, c) => sum + likeCountOf(c), 0);
+    const stats = {
+      author,
+      dry_run: dryRun,
+      course_count: courses.length,
+      courses_with_likes: courses.filter(c => likeCountOf(c) > 0).length,
+      like_rows: likes.length,
+      total_like_count: totalLikeCount,
+      incident_id: null,
+    };
+    if (dryRun || (totalLikeCount === 0 && likes.length === 0)) {
+      await client.query("COMMIT");
+      return stats;
+    }
+
+    const backups = await backupLikes(client, likes.map(l => l.id), MANUAL_RESET_ACTION);
+    if (likes.length > 0) await client.query("DELETE FROM likes WHERE id = ANY($1::int[])", [likes.map(l => l.id)]);
+    await client.query("UPDATE courses SET like_count = 0 WHERE author = $1", [author]);
+
+    const { rows: ins } = await client.query(
+      `INSERT INTO like_fraud_incidents
+         (course_id, author, removed_count, action, disposable_ratio, prior_incident_count)
+       VALUES ($1, $2, $3, $4, NULL, 0)
+       RETURNING id`,
+      [MANUAL_RESET_COURSE_LABEL, author, Math.max(totalLikeCount, likes.length), MANUAL_RESET_ACTION]
+    );
+    const incidentId = ins[0].id;
+    stats.incident_id = incidentId;
+    if (backups.length > 0) {
+      await client.query("UPDATE deleted_likes SET incident_id = $1 WHERE id = ANY($2::int[])", [incidentId, backups.map(b => b.id)]);
+    }
+
+    // like_count のうち、likesテーブルに行がなかった分（7日より古いいいね数）をコースごとに保存する
+    const rowsPerCourse = new Map();
+    for (const l of likes) rowsPerCourse.set(l.course_id, (rowsPerCourse.get(l.course_id) || 0) + 1);
+    const baseIds = [], baseVals = [];
+    for (const c of courses) {
+      const base = likeCountOf(c) - (rowsPerCourse.get(c.id) || 0);
+      if (base > 0) { baseIds.push(c.id); baseVals.push(base); }
+    }
+    if (baseIds.length > 0) {
+      await client.query(
+        `INSERT INTO deleted_like_counts (incident_id, course_id, base_count)
+         SELECT $1, x.c, x.n FROM unnest($2::text[], $3::int[]) AS x(c, n)`,
+        [incidentId, baseIds, baseVals]
+      );
+    }
+
+    await client.query("COMMIT");
+    return stats;
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/** 検知履歴1件の、リセットした古いいいね数(基礎分)の合計と、未復元の合計 */
+async function getIncidentBaseCounts(incidentId) {
+  const { rows } = await pool.query(
+    `SELECT COALESCE(SUM(base_count), 0)                              AS total,
+            COALESCE(SUM(base_count) FILTER (WHERE NOT restored), 0)  AS unrestored,
+            COUNT(*)                                                  AS courses
+     FROM deleted_like_counts WHERE incident_id = $1`,
+    [incidentId]
+  );
+  return {
+    total: parseInt(rows[0].total, 10),
+    unrestored: parseInt(rows[0].unrestored, 10),
+    courses: parseInt(rows[0].courses, 10),
+  };
+}
+
 /** 古いバックアップを削除する（DB容量対策。復元できる期間 = retentionDays） */
 async function cleanupOldDeletedLikes(retentionDays = 30) {
   const cutoff = Math.floor(Date.now() / 1000) - retentionDays * 24 * 60 * 60;
+  await pool.query("DELETE FROM deleted_like_counts WHERE deleted_at < $1", [cutoff]);
   const { rowCount } = await pool.query("DELETE FROM deleted_likes WHERE deleted_at < $1", [cutoff]);
   if (rowCount > 0) console.log(`🗑️ 古い削除いいねのバックアップを ${rowCount} 件削除しました`);
 }
@@ -2622,6 +2774,7 @@ module.exports = {
   autoPurgeSuspiciousLikes,
   purgeDuplicateLikes, autoPurgeDuplicateLikes,
   listIncidentDeletedLikes, restoreDeletedLikes, cleanupOldDeletedLikes,
+  resetAuthorLikes, getIncidentBaseCounts,
   loadOnlinePeaks, trackOnlinePeak, getOnlinePeaks, cleanupOldOnlinePeaks,
   countWeeklyActiveUsers, countRegisteredMakers,
   getBattleRank, getOnlineMakerInfo, recordBattleResult, calcBattleRatings, calcBattleDelta,

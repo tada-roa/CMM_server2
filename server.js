@@ -1556,6 +1556,35 @@ async function handleManageAPI(req, res) {
     return;
   }
 
+  // POST /api/reset-author-likes { author, dryRun }
+  // 指定職人の全コースのいいね数を0にし、likesテーブルのいいねも全て削除する。
+  // 削除したいいねはバックアップされ、「不正いいね自動検知履歴」(action=manual_reset)から復元できる。
+  // dryRun=true のときは件数だけ返して何も変更しない。
+  if (req.method === "POST" && pathname === "/api/reset-author-likes") {
+    let body = "";
+    req.on("data", d => body += d);
+    req.on("end", async () => {
+      try {
+        const { author, dryRun } = JSON.parse(body);
+        if (!isValidStr(author)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "author は必須です" }));
+          return;
+        }
+        const result = await db.resetAuthorLikes(author, dryRun === true);
+        if (!result.dry_run && result.incident_id) {
+          console.log(`🧽 職人のいいねを全てリセット: author=${author} courses=${result.course_count} likeCount=${result.total_like_count} likeRows=${result.like_rows} incident=${result.incident_id}`);
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, result }));
+      } catch (e) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
+    return;
+  }
+
   // GET /api/like-fraud-incident-likes?id=N (検知履歴1件で削除したいいねの、ユーザー名ごとの内訳)
   if (req.method === "GET" && pathname === "/api/like-fraud-incident-likes") {
     try {
@@ -1566,8 +1595,9 @@ async function handleManageAPI(req, res) {
         return;
       }
       const users = await db.listIncidentDeletedLikes(id);
+      const base = await db.getIncidentBaseCounts(id); // 「職人のいいねを全てリセット」で戻す、7日より古いいいね数の分
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, users }));
+      res.end(JSON.stringify({ ok: true, users, base }));
     } catch (e) {
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: e.message }));
@@ -1590,7 +1620,7 @@ async function handleManageAPI(req, res) {
         }
         const onlyUsername = isValidStr(username) ? username : null;
         const result = await db.restoreDeletedLikes(incidentId, onlyUsername);
-        console.log(`♻️ 自動削除したいいねを復元: incident=${incidentId}${onlyUsername ? " username=" + onlyUsername : ""} restored=${result.restored_count}`);
+        console.log(`♻️ 自動削除したいいねを復元: incident=${incidentId}${onlyUsername ? " username=" + onlyUsername : ""} restored=${result.restored_count} base_restored=${result.base_restored_count}`);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, result }));
       } catch (e) {

@@ -177,6 +177,8 @@
       <p style="font-size:0.85rem;color:#94a3b8;margin-bottom:0.75rem;">
         自動削除したいいねは30日間バックアップされ、「内訳・復元」から履歴ごと・ユーザー名ごとに復元できます。
         復元したいいねは、以後の自動検知・自動削除の対象から外れます。
+        「職人のいいねを全てリセット」（手動）の履歴も、ここから同じように復元できます
+        （ユーザー名ごとの復元はいいねの記録がある分のみ。「すべて復元」では7日より古いいいね数の分も戻ります）。
         なお、職人への措置（全コースのいいね/プレイ数リセット・職人登録のpending化）は復元されません。
       </p>
       <button class="btn-neutral" onclick="loadFraudIncidents()">履歴を読み込む</button>
@@ -191,6 +193,22 @@
           <tbody id="fraud-tbody"></tbody>
         </table>
       </div>
+    </div>
+
+    <!-- 職人のいいねを全てリセット -->
+    <div class="card wide">
+      <h2>🧽 職人のいいねを全てリセット</h2>
+      <p style="font-size:0.85rem;color:#94a3b8;margin-bottom:0.75rem;">
+        指定した職人の全コースについて、いいね数を0にし、いいねの記録（ユーザー名ごと）も全て削除します。
+        復元済みの保護されたいいねも対象です。リセットしたいいねは30日間バックアップされ、上の
+        「不正いいね自動検知履歴」（「職人のいいねを全てリセット（手動）」の行）から復元できます。
+        手動リセットは、不正いいね自動検知の「繰り返し検知」の回数には数えません。
+      </p>
+      <div style="display:flex;gap:0.5rem;">
+        <input id="reset-author-input" type="text" placeholder="職人名" style="margin-top:0;">
+        <button class="btn-warn" style="margin-top:0;width:auto;padding:0.6rem 1.2rem;white-space:nowrap;" onclick="resetAuthorLikes(document.getElementById('reset-author-input').value, 'reset-msg')">いいねを全てリセット</button>
+      </div>
+      <div id="reset-msg" class="msg"></div>
     </div>
 
     <!-- 使用不可CMD管理 -->
@@ -336,6 +354,7 @@
           ボタンを押すと、この職人のコースについた該当ユーザー名のいいねを削除し、いいね数も同じ件数だけ減らします（実行前に件数を確認できます）。
         </p>
         <button class="btn-danger" style="margin-top:0.5rem;width:auto;padding:0.6rem 1.2rem;" onclick="purgeAuthorLikes()">この職人の不正分いいねを削除</button>
+        <button class="btn-warn" style="margin-top:0.5rem;width:auto;padding:0.6rem 1.2rem;" onclick="resetAuthorLikes(currentLikerAuthor, 'liker-msg')">この職人のいいねを全てリセット</button>
         <div class="table-wrap">
           <table>
             <thead>
@@ -442,6 +461,7 @@
       auto_purge: "不正分いいね自動削除（職人単位）",
       auto_purge_reset: "不正分削除＋全コースいいね/プレイ数リセット＋職人登録をpending化",
       auto_dup_like: "重複いいね自動削除（共通の職人名のユーザー名）",
+      manual_reset: "職人のいいねを全てリセット（手動）",
     };
 
     // 内訳を開いている履歴ID（再読み込み後も開いたままにする）
@@ -475,8 +495,11 @@
         const banDaysText = inc.ban_days ? inc.ban_days + "日" : "-";
         const backup = parseInt(inc.backup_count, 10) || 0;
         const restored = parseInt(inc.restored_count, 10) || 0;
-        const restoreCell = backup > 0
-          ? `<span style="color:#94a3b8;font-size:0.8rem;white-space:nowrap;">復元済み ${restored}/${backup}</span>
+        const baseBackup = parseInt(inc.base_backup_count, 10) || 0;
+        const baseRestored = parseInt(inc.base_restored_count, 10) || 0;
+        const baseText = baseBackup > 0 ? ` ／ 古い分 ${baseRestored}/${baseBackup}コース` : "";
+        const restoreCell = (backup > 0 || baseBackup > 0)
+          ? `<span style="color:#94a3b8;font-size:0.8rem;white-space:nowrap;">復元済み ${restored}/${backup}${baseText}</span>
              <button class="btn-neutral small" data-detail="${inc.id}">内訳・復元</button>`
           : `<span style="color:#64748b;font-size:0.8rem;">バックアップなし</span>`;
         tr.innerHTML = `
@@ -517,9 +540,12 @@
       detail.className = "detail-row";
       const td = document.createElement("td");
       td.colSpan = 9;
-      const unrestored = data.users.reduce((sum, u) => sum + (u.total - u.restored), 0);
+      const base = data.base || { total: 0, unrestored: 0, courses: 0 };
+      const unrestoredRows = data.users.reduce((sum, u) => sum + (u.total - u.restored), 0);
+      const unrestored = unrestoredRows + base.unrestored;
       let html = `<div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;">
-          <span style="font-size:0.85rem;color:#94a3b8;">削除したいいね ${data.users.reduce((s, u) => s + u.total, 0)} 件のうち、未復元 ${unrestored} 件</span>
+          <span style="font-size:0.85rem;color:#94a3b8;">削除したいいね ${data.users.reduce((s, u) => s + u.total, 0)} 件のうち、未復元 ${unrestoredRows} 件` +
+          (base.total > 0 ? ` ／ 7日より古いいいね数 ${base.total} のうち、未復元 ${base.unrestored}（「すべて復元」で戻ります）` : "") + `</span>
           <button class="btn-ok small" id="restore-all-btn" ${unrestored === 0 ? "disabled" : ""}>すべて復元</button>
         </div>
         <table>
@@ -534,6 +560,9 @@
           <td>${u.restored}/${u.total}</td>
           <td>${left > 0 ? `<button class="btn-ok small" data-user="${escapeHtml(u.username)}">このユーザー名を復元</button>` : `<span style="color:#64748b;">-</span>`}</td>
         </tr>`;
+      }
+      if (data.users.length === 0) {
+        html += `<tr><td colspan="5" style="color:#64748b;">ユーザー名ごとの記録はありません（7日より古いいいね数のみ）</td></tr>`;
       }
       html += `</tbody></table>`;
       td.innerHTML = html;
@@ -565,6 +594,7 @@
       const r = data.result;
       await loadFraudIncidents(incidentId);
       let text = `復元しました（${r.restored_count}件）`;
+      if (r.base_restored_count > 0) text += ` / 7日より古いいいね数の分 ${r.base_restored_count}`;
       if (r.already_exists_count > 0) text += ` / 既に同じいいねがあったため戻さなかったもの ${r.already_exists_count}件`;
       if (r.missing_course_count > 0) text += ` / コースが削除済みで戻せなかったもの ${r.missing_course_count}件`;
       showMsg("fraud-msg", text, true);
@@ -731,6 +761,45 @@
         `;
         tbody.appendChild(tr);
       }
+    }
+
+
+    // ── 職人のいいねを全てリセット ──
+    // まず件数だけ確認(dryRun)し、確認ダイアログを出してから実行する。復元は「不正いいね自動検知履歴」から行う。
+    async function resetAuthorLikes(author, msgId) {
+      msgId = msgId || "reset-msg";
+      author = (author || "").trim();
+      if (!author) { showMsg(msgId, "職人名を入力してください", false); return; }
+
+      const preview = await apiFetch("/api/reset-author-likes", { author, dryRun: true, _msgId: msgId });
+      if (!preview) return;
+      if (!preview.ok) { showMsg(msgId, preview.error || "エラーが発生しました", false); return; }
+      const p = preview.result;
+      if (p.course_count === 0) { showMsg(msgId, `職人「${author}」のコースが見つかりません`, false); return; }
+      if (p.total_like_count === 0 && p.like_rows === 0) {
+        showMsg(msgId, `職人「${author}」の ${p.course_count} コースには、リセットするいいねがありません`, true);
+        return;
+      }
+
+      const ok = confirm(
+        `職人「${author}」の全コース（${p.course_count}コース）のいいねをリセットします。\\n\\n` +
+        `・いいね数の合計 ${p.total_like_count} を0にします（いいねのあるコース: ${p.courses_with_likes}）\\n` +
+        `・いいねの記録 ${p.like_rows} 件（ユーザー名ごと）を削除します\\n\\n` +
+        `リセットしたいいねは30日間バックアップされ、「不正いいね自動検知履歴」から復元できます。\\n` +
+        `実行しますか？`
+      );
+      if (!ok) return;
+
+      const data = await apiFetch("/api/reset-author-likes", { author, dryRun: false, _msgId: msgId });
+      if (!data) return;
+      if (!data.ok) { showMsg(msgId, data.error || "エラーが発生しました", false); return; }
+      const r = data.result;
+
+      // 再読み込みでメッセージ欄がリセットされるため、読み込み完了後に完了メッセージを表示する
+      await loadFraudIncidents();
+      if (currentLikerAuthor === author) await loadLikersForAuthor(author);
+      if (document.getElementById("liker-table").style.display !== "none") await loadAuthorLikers();
+      showMsg(msgId, `職人「${author}」のいいねをリセットしました（いいね数 ${r.total_like_count} / 記録 ${r.like_rows} 件）。「不正いいね自動検知履歴」から復元できます`, true);
     }
 
     // ── 職人別 いいねしているユーザー名 ──
