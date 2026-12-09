@@ -363,7 +363,49 @@ async function sendEncodedItems(setter, userId, cmd, items) {
   }
 }
 
-function encodeCourseInfo(row, index, isOfficial) {
+// ── 職人名の色（CMD=3,10〜19 の、職人名の後ろの「公式ユーザー」の値）──
+//   0=通常 / 1=青(公式) / 2=緑 / 5=紫。優先順位は 公式(青) > 紫 > 緑。
+//   公式: official_makers にいる職人
+//   紫:   直近1週間のオンライン時間(onlineUsernames に載っていた時間)が最も長いユーザー名の職人
+//         （投稿も職人登録もしていないユーザー名と、公式職人が紐づくユーザー名は飛ばして次の人）
+//   緑:   コース/職人/バトルの各ランキング(週間・全期間)の1位の職人
+//   紫・緑の対象は DB から求めて AUTHOR_COLOR_CACHE_MS の間キャッシュする（送信のたびには集計しない）
+const AUTHOR_COLOR = { NORMAL: 0, OFFICIAL: 1, GREEN: 2, PURPLE: 5 };
+const AUTHOR_COLOR_CACHE_MS = 60 * 1000;
+let authorColorCache = { at: 0, purple: null, green: new Set() };
+let authorColorPromise = null;
+
+async function getAuthorColors() {
+  if (Date.now() - authorColorCache.at < AUTHOR_COLOR_CACHE_MS) return authorColorCache;
+  if (!authorColorPromise) {
+    authorColorPromise = db.computeAuthorColors()
+      .then(c => {
+        const before = `${authorColorCache.purple}|${[...authorColorCache.green].sort().join(",")}`;
+        const purpleAuthor = c.purple ? c.purple.author : null;
+        authorColorCache = { at: Date.now(), purple: purpleAuthor, green: c.green };
+        const after = `${purpleAuthor}|${[...c.green].sort().join(",")}`;
+        if (before !== after) {
+          console.log(`🎨 職人名の色の対象を更新: 紫=${purpleAuthor ? `${purpleAuthor}(ユーザー名=${c.purple.username}, ${Math.round(c.purple.seconds / 60)}分)` : "なし"} / 緑=${JSON.stringify(c.greenSources)}`);
+        }
+      })
+      .catch(e => {
+        // 失敗したときは前回の対象をそのまま使い、次の呼び出しで再試行する
+        console.error("職人名の色の対象の取得失敗:", e.message);
+      })
+      .finally(() => { authorColorPromise = null; });
+  }
+  await authorColorPromise;
+  return authorColorCache;
+}
+
+function authorColorValue(author, isOfficial, colors) {
+  if (isOfficial)                                return AUTHOR_COLOR.OFFICIAL;
+  if (colors.purple && colors.purple === author) return AUTHOR_COLOR.PURPLE;
+  if (colors.green.has(author))                  return AUTHOR_COLOR.GREEN;
+  return AUTHOR_COLOR.NORMAL;
+}
+
+function encodeCourseInfo(row, index, ownerColor) {
   const clearRate = row.attempt_count > 0
     ? Math.round(row.clear_count / row.attempt_count * 10000) / 100
     : 0;
@@ -376,49 +418,60 @@ function encodeCourseInfo(row, index, isOfficial) {
     + encodeAlphabet(row.id)
     + encodeAlphabet(row.author)
     + encodeLen(row.posted_at)
-    + encodeLen(isOfficial ? 1 : 0)
+    + encodeLen(ownerColor)
     + encodeLen(row.red ? 1 : 0);
 }
 
 async function sendCourseList(setter, userId, cmd, rows) {
-  const officialSet = new Set((await db.pool.query("SELECT name FROM official_makers")).rows.map(r => r.name));
-  const items = rows.map((row, i) => encodeCourseInfo(row, i + 1, officialSet.has(row.author)));
+  const [officialRes, colors] = await Promise.all([
+    db.pool.query("SELECT name FROM official_makers"),
+    getAuthorColors(),
+  ]);
+  const officialSet = new Set(officialRes.rows.map(r => r.name));
+  const items = rows.map((row, i) => encodeCourseInfo(row, i + 1, authorColorValue(row.author, officialSet.has(row.author), colors)));
   await sendEncodedItems(setter, userId, cmd, items);
 }
 
 // CMD=16,17,19共通: 何番目(Len) + author(alphabet) + 職人ポイント(Len)
-//   + 直近投稿日(LenLen) + 公式ユーザー(Len, 1/0)
+//   + 直近投稿日(LenLen) + 職人名の色(Len, 0=通常/1=青(公式)/2=緑/5=紫)
 // ※いいね数・プレイ数は送らない
-function encodeMakerRankRow(row, index) {
+function encodeMakerRankRow(row, index, colors) {
   return encodeLen(index)
     + encodeAlphabet(row.author)
     + encodeLen(Math.round(row.point))
     + encodeLenLen(minutesToDateTimeInt(row.latest_posted_at))
-    + encodeLen(row.is_official ? 1 : 0);
+    + encodeLen(authorColorValue(row.author, row.is_official, colors));
 }
 
-// CMD=82,83共通: 順位(Len) + author(alphabet) + 勝利数(Len) + レート(Len)
+// CMD=82,83共通: 順位(Len) + author(alphabet) + 勝利数(Len) + レート(Len) + 職人名の色(Len, 0=通常/1=青(公式)/2=緑/5=紫)
 //   CMD=82の勝利数は週間の勝利数、CMD=83の勝利数は全期間の勝利数
-function encodeBattleRankRow(row, index) {
+function encodeBattleRankRow(row, index, ownerColor) {
   return encodeLen(index)
     + encodeAlphabet(row.author)
     + encodeLen(row.wins)
-    + encodeLen(row.rating);
+    + encodeLen(row.rating)
+    + encodeLen(ownerColor);
 }
 
 async function sendBattleRankingList(setter, userId, cmd, rows) {
-  const items = rows.map((row, i) => encodeBattleRankRow(row, i + 1));
+  const [officialRes, colors] = await Promise.all([
+    db.pool.query("SELECT name FROM official_makers"),
+    getAuthorColors(),
+  ]);
+  const officialSet = new Set(officialRes.rows.map(r => r.name));
+  const items = rows.map((row, i) => encodeBattleRankRow(row, i + 1, authorColorValue(row.author, officialSet.has(row.author), colors)));
   await sendEncodedItems(setter, userId, cmd, items);
 }
 
 async function sendMakerRankingList(setter, userId, cmd, rows) {
-  const items = rows.map((row, i) => encodeMakerRankRow(row, i + 1));
+  const colors = await getAuthorColors();
+  const items = rows.map((row, i) => encodeMakerRankRow(row, i + 1, colors));
   await sendEncodedItems(setter, userId, cmd, items);
 }
 
 // CMD=18: author(alphabet) + 職人ポイント(全期間)(Len) + 総いいね数(Len) + 総プレイ数(Len)
-//   + 全体順位(Len) + 週間順位(Len) + 直近投稿日(LenLen、未投稿の場合は-1) + 公式ユーザー(Len, 1/0) + 投稿コース数(Len)
-function encodeMakerInfo(row) {
+//   + 全体順位(Len) + 週間順位(Len) + 直近投稿日(LenLen、未投稿の場合は-1) + 職人名の色(Len, 0=通常/1=青(公式)/2=緑/5=紫) + 投稿コース数(Len)
+function encodeMakerInfo(row, colors) {
   const latestPostedEncoded = row.latest_posted_at > 0
     ? encodeLenLen(minutesToDateTimeInt(row.latest_posted_at))
     : encodeLenLen(-1);
@@ -429,7 +482,7 @@ function encodeMakerInfo(row) {
     + encodeLen(row.all_time_rank)
     + encodeLen(row.weekly_rank)
     + latestPostedEncoded
-    + encodeLen(row.is_official ? 1 : 0)
+    + encodeLen(authorColorValue(row.author, row.is_official, colors))
     + encodeLen(row.total_courses);
 }
 
@@ -577,7 +630,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
       await sendCloud(setter, randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(300));
       return;
     }
-    const payload = encodeLenLen(parseInt(userId)) + encodeLen(CMD.MAKER_INFO) + encodeMakerInfo(info);
+    const payload = encodeLenLen(parseInt(userId)) + encodeLen(CMD.MAKER_INFO) + encodeMakerInfo(info, await getAuthorColors());
     await sendCloud(setter, randomCloud(), payload);
     await sendEndMarker(setter, userId);
     return;
@@ -587,6 +640,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
   // リクエスト: 基礎データ(userId + cmd + username) + 職人名(alphabet)
   // 返信: userId(LenLen) + cmd(Len) + バトルレート(Len) + 週間バトルランキング順位(Len)
   //        + 全週間バトルランキング順位(Len) + 総試合数(Len) + 勝利回数(Len)
+  //        + 職人名の色(Len, 0=通常/1=青(公式)/2=緑/5=紫) ← 一番最後
   // 対象の職人が存在しない場合は CMD=300 を返す（CMD=18と同じ）
   if (cmd === CMD.GET_ONLINE_MAKER_INFO) {
     const { value: targetAuthor } = decodeAlphabet(s, pos);
@@ -602,7 +656,8 @@ async function handleRequest(s, setter, getOnlineUsers) {
       + encodeLen(info.weekly_rank)
       + encodeLen(info.all_rank)
       + encodeLen(info.matches)
-      + encodeLen(info.wins);
+      + encodeLen(info.wins)
+      + encodeLen(authorColorValue(targetAuthor, await db.isOfficialMaker(targetAuthor), await getAuthorColors()));
     await sendCloud(setter, randomCloud(), payload);
     return;
   }
@@ -1768,6 +1823,49 @@ class CloudManager {
     return Array.from(this.recentUsers.keys());
   }
 
+  // ── オンライン時間の記録（紫の職人名の判定用）──
+  // 1分ごとに、そのとき onlineUsernames に載っているユーザー名全員へ経過秒数を足し、DB(online_time_hourly)へ保存する。
+  // 保存に失敗したぶんは次回にまとめて再試行する。サーバー停止時(SIGTERM)にも残りを保存する。
+  startOnlineTimeTracking() {
+    this.onlineTimePending = new Map(); // bucket -> Map(username -> seconds)
+    this.lastOnlineTick = Date.now();
+    setInterval(async () => {
+      const now = Date.now();
+      const dt = Math.min(Math.round((now - this.lastOnlineTick) / 1000), 120);
+      this.lastOnlineTick = now;
+      if (dt > 0) {
+        const bucket = Math.floor(now / 1000 / 3600);
+        let m = this.onlineTimePending.get(bucket);
+        if (!m) { m = new Map(); this.onlineTimePending.set(bucket, m); }
+        for (const username of this.getOnlineUsernames()) m.set(username, (m.get(username) || 0) + dt);
+      }
+      await this.flushOnlineTime();
+    }, 60 * 1000).unref();
+    setInterval(() => {
+      db.cleanupOldOnlineTime().catch(e => console.error("オンライン時間の古い記録の削除失敗:", e.message));
+    }, 60 * 60 * 1000).unref();
+    db.cleanupOldOnlineTime().catch(() => {});
+    console.log("📅 オンライン時間の記録: 1分ごと（直近1週間の合計が最長のユーザー名の職人を紫に）");
+  }
+
+  async flushOnlineTime() {
+    if (!this.onlineTimePending || this.onlineTimePending.size === 0) return;
+    const batch = this.onlineTimePending;
+    this.onlineTimePending = new Map();
+    const entries = [];
+    for (const [bucket, m] of batch) for (const [username, sec] of m) entries.push([bucket, username, sec]);
+    try {
+      await db.addOnlineTime(entries);
+    } catch (e) {
+      console.error("オンライン時間の保存失敗（次回に再試行）:", e.message);
+      for (const [bucket, m] of batch) {
+        let cur = this.onlineTimePending.get(bucket);
+        if (!cur) { cur = new Map(); this.onlineTimePending.set(bucket, cur); }
+        for (const [username, sec] of m) cur.set(username, (cur.get(username) || 0) + sec);
+      }
+    }
+  }
+
   enqueue(name, value, setter, source) {
     this.queue.push({ name, value, setter, source, receivedAt: Date.now() });
     if (!this.processing) this.processQueue();
@@ -2092,6 +2190,8 @@ class CloudManager {
     this.scheduleDailyCleanup();
     this.scheduleBattleRoomSettle();
     this.scheduleServerVersionBroadcast();
+    this.startOnlineTimeTracking();
+    getAuthorColors(); // 起動直後に紫・緑の対象を求めておく（失敗しても次の呼び出しで再試行される）
 
     getServerStatus = () => ({
       scratch:   this.scratch.conn?.readyState === WebSocket.OPEN ? "connected" : "disconnected",
@@ -2139,11 +2239,13 @@ class CloudManager {
       const t = this.turbowarp.conn?.readyState === WebSocket.OPEN ? "✅" : "❌";
       console.log(`💡 Health - Scratch:${s} TurboWarp:${t} Queue:${this.queue.length} Online:${this.getOnlineUsers()}`);
     }, 5 * 60 * 1000);
-    const shutdown = () => {
+    const shutdown = async () => {
       console.log("🛑 シャットダウン...");
       try { this.scratch.conn?.close();   } catch (_) {}
       try { this.turbowarp.conn?.close(); } catch (_) {}
       server.close();
+      // 記録中のオンライン時間を保存してから終了する（最大3秒待つ）
+      await Promise.race([this.flushOnlineTime().catch(() => {}), new Promise(r => setTimeout(r, 3000))]);
       db.pool.end();
       process.exit(0);
     };

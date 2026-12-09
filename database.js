@@ -220,6 +220,15 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_deleted_like_counts_incident ON deleted_like_counts(incident_id);
     CREATE INDEX IF NOT EXISTS idx_deleted_like_counts_deleted_at ON deleted_like_counts(deleted_at);
 
+    -- ユーザー名ごとの「オンライン(onlineUsernames)に載っていた時間」。1時間ごとの区切り(bucket)に秒数を足していく。
+    -- 直近1週間(168区切り)の合計が最も長いユーザー名に紐づく職人の名前を紫にする(getOnlineTimeRanking / findPurpleAuthor)
+    CREATE TABLE IF NOT EXISTS online_time_hourly (
+      bucket   BIGINT NOT NULL,   -- UNIX秒 / 3600 (1時間ごと)
+      username TEXT   NOT NULL,
+      seconds  INT    NOT NULL DEFAULT 0,
+      PRIMARY KEY (bucket, username)
+    );
+
     -- 管理ページで設定する「使用不可CMD」
     CREATE TABLE IF NOT EXISTS disabled_cmds (
       cmd        INT     PRIMARY KEY,
@@ -1938,6 +1947,127 @@ async function restoreDeletedLikes(incidentId, username = null) {
 }
 
 
+
+// ─────────────────────────────────────────────
+// 職人名の色（CMD=3,10〜19 の「公式ユーザー」の値）
+//   0=通常 / 1=青(公式) / 2=緑 / 5=紫。優先順位は 公式(青) > 紫 > 緑。
+//   紫: 直近1週間のオンライン時間が最も長いユーザー名の職人（公式職人は飛ばして次の人）
+//   緑: コース/職人/バトルの各ランキング(週間・全期間)の1位の職人
+// ─────────────────────────────────────────────
+const ONLINE_TIME_WINDOW_BUCKETS = 24 * 7;   // 集計期間: 直近1週間（1時間ごとの区切り×168）
+const PURPLE_CANDIDATE_LIMIT = 200;          // 紫の候補にするオンライン時間の上位ユーザー名の数
+
+function currentOnlineBucket() { return Math.floor(Date.now() / 1000 / 3600); }
+
+/** オンライン時間を加算する。entries: [[bucket, username, seconds], ...]（(bucket, username)は重複しないこと） */
+async function addOnlineTime(entries) {
+  if (!entries || entries.length === 0) return;
+  await pool.query(
+    `INSERT INTO online_time_hourly (bucket, username, seconds)
+     SELECT x.b, x.u, x.s FROM unnest($1::bigint[], $2::text[], $3::int[]) AS x(b, u, s)
+     ON CONFLICT (bucket, username)
+     DO UPDATE SET seconds = online_time_hourly.seconds + EXCLUDED.seconds`,
+    [entries.map(e => e[0]), entries.map(e => e[1]), entries.map(e => e[2])]
+  );
+}
+
+/** 直近1週間のオンライン時間が長い順（同じなら、ユーザー名順） */
+async function getOnlineTimeRanking(limit) {
+  const { rows } = await pool.query(
+    `SELECT username, SUM(seconds)::int AS seconds
+     FROM online_time_hourly
+     WHERE bucket > $1
+     GROUP BY username
+     ORDER BY seconds DESC, username ASC
+     LIMIT $2`,
+    [currentOnlineBucket() - ONLINE_TIME_WINDOW_BUCKETS, limit]
+  );
+  return rows;
+}
+
+/** 集計期間より古いオンライン時間を削除する（1時間ごとに実行） */
+async function cleanupOldOnlineTime() {
+  await pool.query("DELETE FROM online_time_hourly WHERE bucket <= $1", [currentOnlineBucket() - ONLINE_TIME_WINDOW_BUCKETS - 2]);
+}
+
+/**
+ * 紫にする職人を1人選ぶ。オンライン時間が長い順にユーザー名を見て、最初に条件を満たしたユーザー名の職人にする。
+ *   ・投稿したコース(courses.username)か、職人登録(maker_accounts, 本登録済みのもの)で職人名がわかるユーザー名だけが対象
+ *     （どちらもないユーザー名は飛ばす）
+ *   ・そのユーザー名に紐づく職人名のうち1つでも公式(official_makers)なら飛ばす
+ *   ・職人名が複数あるときは、本登録した職人名（複数なら新しい登録）を優先し、なければ最後に投稿したコースの職人名にする
+ * 戻り値: { author, username, seconds } / 該当なしは null
+ */
+async function findPurpleAuthor() {
+  const ranking = await getOnlineTimeRanking(PURPLE_CANDIDATE_LIMIT);
+  const names = ranking.map(r => r.username).filter(Boolean);
+  if (names.length === 0) return null;
+
+  const [courseRes, acctRes, officialRes] = await Promise.all([
+    pool.query(
+      `SELECT username, author, MAX(posted_at) AS last_at
+       FROM courses WHERE username = ANY($1::text[]) GROUP BY username, author`, [names]
+    ),
+    pool.query(
+      `SELECT username, author, created_at
+       FROM maker_accounts WHERE status = 'confirmed' AND username = ANY($1::text[])`, [names]
+    ),
+    pool.query("SELECT name FROM official_makers"),
+  ]);
+  const officialSet = new Set(officialRes.rows.map(r => r.name));
+
+  const byUser = new Map();
+  const entryOf = u => {
+    let v = byUser.get(u);
+    if (!v) { v = { authors: new Set(), account: null, course: null }; byUser.set(u, v); }
+    return v;
+  };
+  for (const r of courseRes.rows) {
+    const v = entryOf(r.username);
+    v.authors.add(r.author);
+    const ts = parseInt(r.last_at, 10) || 0;
+    if (!v.course || ts > v.course.ts) v.course = { author: r.author, ts };
+  }
+  for (const r of acctRes.rows) {
+    const v = entryOf(r.username);
+    v.authors.add(r.author);
+    const ts = parseInt(r.created_at, 10) || 0;
+    if (!v.account || ts > v.account.ts) v.account = { author: r.author, ts };
+  }
+
+  for (const r of ranking) {
+    const v = byUser.get(r.username);
+    if (!v || v.authors.size === 0) continue;                      // 投稿も職人登録もしていない
+    if ([...v.authors].some(a => officialSet.has(a))) continue;    // 1つでも公式なら飛ばす
+    return { author: (v.account || v.course).author, username: r.username, seconds: r.seconds };
+  }
+  return null;
+}
+
+/**
+ * 職人名の色の対象をまとめて求める（サーバー側で一定時間キャッシュして使う）。
+ * 緑は、6つのランキング（コース/職人/バトル × 週間/全期間）の1位の職人。
+ * 週間コースランキングと全期間コースランキングは、いいねが0のコースしかない場合は1位にしない。
+ * 戻り値: { purple: {author, username, seconds}|null, green: Set<author>, greenSources: {ランキング名: author} }
+ */
+async function computeAuthorColors() {
+  const [courseWeek, courseAll, makerWeek, makerAll, battleWeek, battleAll, purple] = await Promise.all([
+    getWeeklyRanking(1), getAllTimeRanking(1),
+    getMakerRankingWeek(1), getMakerRankingAllTime(1),
+    getBattleRankingWeek(1), getBattleRankingAll(1),
+    findPurpleAuthor(),
+  ]);
+  const greenSources = {};
+  const top = (name, rows, ok = () => true) => { if (rows[0] && rows[0].author && ok(rows[0])) greenSources[name] = rows[0].author; };
+  top("コース週間", courseWeek, r => r.like_count > 0);
+  top("コース全期間", courseAll, r => r.like_count > 0);
+  top("職人週間", makerWeek);
+  top("職人全期間", makerAll);
+  top("バトル週間", battleWeek);
+  top("バトル全期間", battleAll);
+  return { purple, green: new Set(Object.values(greenSources)), greenSources };
+}
+
 // ─────────────────────────────────────────────
 // 職人のいいねを全てリセット（管理ページの手動操作）
 // その職人の全コースの like_count を0にし、likesテーブルのいいねも全て削除する（復元済みの保護いいねも含む）。
@@ -2775,6 +2905,7 @@ module.exports = {
   purgeDuplicateLikes, autoPurgeDuplicateLikes,
   listIncidentDeletedLikes, restoreDeletedLikes, cleanupOldDeletedLikes,
   resetAuthorLikes, getIncidentBaseCounts,
+  addOnlineTime, getOnlineTimeRanking, cleanupOldOnlineTime, findPurpleAuthor, computeAuthorColors,
   loadOnlinePeaks, trackOnlinePeak, getOnlinePeaks, cleanupOldOnlinePeaks,
   countWeeklyActiveUsers, countRegisteredMakers,
   getBattleRank, getOnlineMakerInfo, recordBattleResult, calcBattleRatings, calcBattleDelta,
