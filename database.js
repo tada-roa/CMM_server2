@@ -2003,12 +2003,13 @@ async function cleanupOldOnlineTime() {
 
 /**
  * 紫にする職人を1人選ぶ。オンライン時間が長い順にユーザー名を見て、最初に条件を満たしたユーザー名の職人にする。
+ *   ・ログイン記録があれば、ログインした職人のうち投稿コース数が最も多い職人。ない場合は下の条件で選ぶ
  *   ・投稿したコース(courses.username)か、職人登録(maker_accounts, 本登録済みのもの)で職人名がわかるユーザー名だけが対象
  *     （どちらもないユーザー名は飛ばす）
  *   ・そのユーザー名に紐づく職人名のうち1つでも公式(official_makers)なら飛ばす
- *   ・職人名が複数あるときは、そのユーザー名でコースを一番多く投稿している職人名にする
+ *   ・ログイン記録がなく職人名が複数あるときは、そのユーザー名でコースを一番多く投稿している職人名にする
  *     （同数なら最後に投稿した職人名、コースがなければ新しく本登録した職人名）
- * 戻り値: { author, username, seconds } / 該当なしは null
+ * 戻り値: { author, username, seconds, linkSource } / 該当なしは null
  */
 async function findPurpleAuthor() {
   const list = await analyzePurpleCandidates(PURPLE_CANDIDATE_LIMIT);
@@ -2019,8 +2020,9 @@ async function findPurpleAuthor() {
 // ── ユーザー名と職人名の紐づけ ──
 // 1) ログイン記録(maker_login_records)を最優先する。パスワードで本人確認済みなので「今そのユーザー名を使っているのはこの職人」と言える。
 //      ・有効期限: 最後のログインから PURPLE_LOGIN_VALID_DAYS 日
-//      ・1つのユーザー名で別々の職人にログインしていたら、最後にログインした職人
-//      ・ログイン記録がある場合は、その職人だけを紐づけとして使う（古い投稿コースなどは見ない）
+//      ・1つのユーザー名で複数の職人にログインしていたら、有効期限内の全員を紐づけて、投稿コース数が最も多い職人1人を紫にする
+//        （コース数は、投稿ユーザー名を問わずその職人の全コース。同数なら最後にログインした職人）
+//      ・ログイン記録がある場合は、その職人たちだけを紐づけとして使う（古い投稿コースなどは見ない）
 // 2) ログイン記録がなければ、これまで通り「投稿したコース」と「本登録」から探す。
 //      ・投稿コースは、期限内のものだけを使う（別人が同じユーザー名を使っている可能性があるため）。
 //        期限: デフォルト名(player + 4桁)は30日、自分で付けた名前は365日
@@ -2070,7 +2072,7 @@ async function analyzePurpleCandidates(limit) {
 
   const [loginRes, courseRes, acctRes, officialRes] = await Promise.all([
     pool.query(
-      `SELECT DISTINCT ON (r.username) r.username, r.author, r.last_login_at
+      `SELECT r.username, r.author, r.last_login_at
        FROM maker_login_records r
        JOIN maker_accounts a ON a.author = r.author AND a.status = 'confirmed'
        WHERE r.username = ANY($1::text[]) AND r.last_login_at >= $2
@@ -2094,7 +2096,11 @@ async function analyzePurpleCandidates(limit) {
   ]);
   const officialSet = new Set(officialRes.rows.map(r => r.name));
 
-  const loginByUser = new Map(loginRes.rows.map(r => [r.username, { author: r.author, at: parseInt(r.last_login_at, 10) }]));
+  const loginByUser = new Map(); // username -> [{ author, at }]（最後にログインした順）
+  for (const r of loginRes.rows) {
+    if (!loginByUser.has(r.username)) loginByUser.set(r.username, []);
+    loginByUser.get(r.username).push({ author: r.author, at: parseInt(r.last_login_at, 10) });
+  }
   const byUser = new Map();
   const entryOf = u => {
     let v = byUser.get(u);
@@ -2109,15 +2115,24 @@ async function analyzePurpleCandidates(limit) {
   }
   for (const r of acctRes.rows) entryOf(r.username).accounts.set(r.author, parseInt(r.created_at, 10) || 0);
 
+  // ログイン記録で紐づく職人の、投稿コース数（投稿ユーザー名は問わない）
+  const loginAuthors = [...new Set(loginRes.rows.map(r => r.author))];
+  const { rows: totalRows } = await pool.query(
+    "SELECT author, COUNT(*) AS cnt FROM courses WHERE author = ANY($1::text[]) GROUP BY author", [loginAuthors]
+  );
+  const totalCourses = new Map(totalRows.map(r => [r.author, parseInt(r.cnt, 10)]));
+
   return ranking.map((r, i) => {
     const v = byUser.get(r.username) || { hasCourse: false, courses: new Map(), accounts: new Map() };
-    const login = loginByUser.get(r.username);
+    const logins = loginByUser.get(r.username);
     const courseCount = a => v.courses.get(a)?.count || 0;
 
     let linkSource = null, stats = [];
-    if (login) {
-      linkSource = "login";                                   // ログイン記録があれば、その職人だけ
-      stats = [{ author: login.author, courses: courseCount(login.author) }];
+    if (logins) {
+      linkSource = "login";                                   // ログイン記録があれば、ログインした職人だけ
+      // コース数が多い順（同数なら、loginsの並び＝最後にログインした順のまま）
+      stats = logins.map(l => ({ author: l.author, courses: totalCourses.get(l.author) || 0 }))
+        .sort((x, y) => y.courses - x.courses);
     } else {
       const authors = new Set([...v.courses.keys(), ...v.accounts.keys()]);
       if (authors.size > 0) linkSource = "fallback";
@@ -2147,7 +2162,7 @@ async function analyzePurpleCandidates(limit) {
       officialAuthors,
       chosenAuthor: stats.length ? stats[0].author : null,
       linkSource,
-      lastLoginAt: login ? login.at : null,
+      lastLoginAt: logins ? logins[0].at : null,
       isDefaultName: DEFAULT_USERNAME_RE.test(r.username),
       validDays: purpleCourseValidDays(r.username),
       status,
@@ -2394,7 +2409,9 @@ const BATTLE_WEEK_SECONDS   = 7 * 24 * 60 * 60; // 「週間」の対象期間
 // 上がり幅（1対1）
 //   ・格上に勝った: (K÷2) × 倍率。倍率は差が大きいほど増え、差3000以上で4倍（差が小さいうちから伸びやすいカーブ）
 //   ・同格・格下に勝った: K × (1 − 勝つ確率)。ただし最低でも「BATTLE_MIN_GAIN と K÷2 の小さい方」は上がる
-// 下がり幅（1対1）= 2 × L(敗者のレート) × (1 − 勝者の勝つ確率)。最大 BATTLE_MAX_LOSS
+// 下がり幅（1対1）
+//   ・格下に負けた: L から差に比例して増え、差2000以上で L×1.25（3000以下なら25、5000なら15）
+//   ・同格・格上に負けた: 2 × L × (1 − 勝者の勝つ確率)
 //   ・L(r) は同レートに負けたときの下がり幅。3000以下は20、それより上は緩やかに減る（5000で12）
 // ゴールして負けた場合・切断した場合の補正は finishBattleRoom を参照
 const BATTLE_ELO_SCALE      = 1000; // この差があると、レートの高い側が勝つ確率は約91%
@@ -2404,7 +2421,8 @@ const BATTLE_MIN_GAIN       = 10;   // 格下に勝ったときの最低保証
 const BATTLE_LOSS_BASE      = 20;   // L(r) の基本値
 const BATTLE_LOSS_KEEP      = 3000; // このレートまでは L(r) = BATTLE_LOSS_BASE
 const BATTLE_LOSS_DECAY     = 0.6;  // そこから2000上がるごとに、L(r) はこの倍率になる
-const BATTLE_MAX_LOSS       = 25;   // 下がり幅の上限（切断の2倍をかける前）
+const BATTLE_UPSET_LOSS_MULT = 1.25; // 格下に負けたときの下がり幅の上限（L(r)の倍率。切断の2倍をかける前）
+const BATTLE_UPSET_LOSS_DIFF = 2000; // 下がり幅が上限になるレート差
 
 // 勝者のKは、指数関数的に減衰する（レートが上がるほど、上がり幅が急激に小さくなる）。
 // 次の2点を通るように係数を決めている（同格4人対戦で1人が勝った場合、他の3人との平均なので式はそのまま）:
@@ -2438,7 +2456,10 @@ function calcBattleDelta(winnerRating, loserRating) {
 
   const over = Math.max(0, loserRating - BATTLE_LOSS_KEEP);
   const lossBase = BATTLE_LOSS_BASE * Math.pow(BATTLE_LOSS_DECAY, over / 2000);
-  const rawLoss = Math.min(BATTLE_MAX_LOSS, 2 * lossBase * (1 - expectedWin));
+  const lossT = Math.min(Math.max(diff, 0), BATTLE_UPSET_LOSS_DIFF) / BATTLE_UPSET_LOSS_DIFF;
+  const rawLoss = diff > 0
+    ? lossBase * (1 + (BATTLE_UPSET_LOSS_MULT - 1) * lossT)
+    : 2 * lossBase * (1 - expectedWin);
 
   return { gain: Math.max(1, Math.round(rawGain)), loss: Math.max(1, Math.round(rawLoss)) };
 }

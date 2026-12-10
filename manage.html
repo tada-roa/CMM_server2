@@ -846,7 +846,7 @@
         }
         const basis = colorsLinkBasis(c);
         candRows += `<tr><td>${c.rank}</td><td>${escapeHtml(c.username)}</td><td>${colorsFmtDuration(c.seconds)}</td>
-          <td>${c.authorCourses.length ? c.authorCourses.map(a => c.linkSource === "login" ? escapeHtml(a.author) : `${escapeHtml(a.author)}（${a.courses}コース）`).join("、") : "-"}</td>
+          <td>${c.authorCourses.length ? c.authorCourses.map(a => `${escapeHtml(a.author)}（${a.courses}コース）`).join("、") : "-"}</td>
           <td class="color-note">${basis}</td><td>${verdict}</td></tr>`;
       }
 
