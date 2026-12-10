@@ -2388,13 +2388,23 @@ const BATTLE_MAX_RATING     = 9999;       // レートの上限
 const BATTLE_WEEK_SECONDS   = 7 * 24 * 60 * 60; // 「週間」の対象期間
 
 // ── レート計算（Elo式をベースに、レートの範囲0〜9999に合わせて調整）──
-// 勝ったときの上がり幅 = K(勝者のレート) × (1 − 勝者の勝つ確率)
-//   ・K(r) は、レートが低いほど大きく、高いほど小さい（低レートは上がりやすく、高レートは上がりにくい）
-//   ・勝つ確率は、レートの差 BATTLE_ELO_SCALE で決まる（差が大きいほど、レートの高い側が勝つ確率が高い）
-//     → 格下に勝っても少ししか上がらず、格上に勝つと大きく上がる
-// 負けたときの下がり幅 = BATTLE_K_LOSS × (1 − 勝者の勝つ確率)（レートによらず一定。0未満にはならない）
-const BATTLE_ELO_SCALE = 1000; // この差があると、レートの高い側が勝つ確率は約91%
-const BATTLE_K_LOSS    = 40;   // 負けたときのK（レートによらず一定）
+// K(勝者のレート) は、レートが低いほど大きく、高いほど小さい。同レートに勝つと K÷2 上がる。
+// 勝つ確率は、レートの差 BATTLE_ELO_SCALE で決まる（差が大きいほど、レートの高い側が勝つ確率が高い）
+//
+// 上がり幅（1対1）
+//   ・格上に勝った: (K÷2) × 倍率。倍率は差が大きいほど増え、差3000以上で4倍（差が小さいうちから伸びやすいカーブ）
+//   ・同格・格下に勝った: K × (1 − 勝つ確率)。ただし最低でも「BATTLE_MIN_GAIN と K÷2 の小さい方」は上がる
+// 下がり幅（1対1）= 2 × L(敗者のレート) × (1 − 勝者の勝つ確率)。最大 BATTLE_MAX_LOSS
+//   ・L(r) は同レートに負けたときの下がり幅。3000以下は20、それより上は緩やかに減る（5000で12）
+// ゴールして負けた場合・切断した場合の補正は finishBattleRoom を参照
+const BATTLE_ELO_SCALE      = 1000; // この差があると、レートの高い側が勝つ確率は約91%
+const BATTLE_UPSET_MAX_MULT = 4;    // 格上に勝ったときの倍率の上限
+const BATTLE_UPSET_MAX_DIFF = 3000; // 倍率が上限になるレート差
+const BATTLE_MIN_GAIN       = 10;   // 格下に勝ったときの最低保証
+const BATTLE_LOSS_BASE      = 20;   // L(r) の基本値
+const BATTLE_LOSS_KEEP      = 3000; // このレートまでは L(r) = BATTLE_LOSS_BASE
+const BATTLE_LOSS_DECAY     = 0.6;  // そこから2000上がるごとに、L(r) はこの倍率になる
+const BATTLE_MAX_LOSS       = 25;   // 下がり幅の上限（切断の2倍をかける前）
 
 // 勝者のKは、指数関数的に減衰する（レートが上がるほど、上がり幅が急激に小さくなる）。
 // 次の2点を通るように係数を決めている（同格4人対戦で1人が勝った場合、他の3人との平均なので式はそのまま）:
@@ -2414,10 +2424,23 @@ const clampBattleRating = r => Math.min(BATTLE_MAX_RATING, Math.max(BATTLE_MIN_R
 
 /** 1対1での、勝者の上がり幅(gain)と敗者の下がり幅(loss)（どちらも1以上の整数。DBには触らない） */
 function calcBattleDelta(winnerRating, loserRating) {
-  const expectedWin = 1 / (1 + Math.pow(10, (loserRating - winnerRating) / BATTLE_ELO_SCALE));
-  const gain = Math.max(1, Math.round(battleWinK(winnerRating) * (1 - expectedWin)));
-  const loss = Math.max(1, Math.round(BATTLE_K_LOSS * (1 - expectedWin)));
-  return { gain, loss };
+  const diff = loserRating - winnerRating;
+  const expectedWin = 1 / (1 + Math.pow(10, diff / BATTLE_ELO_SCALE));
+  const k = battleWinK(winnerRating);
+
+  let rawGain;
+  if (diff > 0) {
+    const t = Math.min(diff, BATTLE_UPSET_MAX_DIFF) / BATTLE_UPSET_MAX_DIFF;
+    rawGain = (k / 2) * (1 + (BATTLE_UPSET_MAX_MULT - 1) * (1 - (1 - t) ** 2));
+  } else {
+    rawGain = Math.max(k * (1 - expectedWin), Math.min(BATTLE_MIN_GAIN, k / 2));
+  }
+
+  const over = Math.max(0, loserRating - BATTLE_LOSS_KEEP);
+  const lossBase = BATTLE_LOSS_BASE * Math.pow(BATTLE_LOSS_DECAY, over / 2000);
+  const rawLoss = Math.min(BATTLE_MAX_LOSS, 2 * lossBase * (1 - expectedWin));
+
+  return { gain: Math.max(1, Math.round(rawGain)), loss: Math.max(1, Math.round(rawLoss)) };
 }
 
 /** 試合結果から、勝者・敗者の新しいレートを計算する（DBには触らない） */
@@ -2598,6 +2621,7 @@ const BATTLE_AUTH_VALID_SECONDS = 60 * 60;
 
 const BATTLE_RESULT_TIMEOUT_SECONDS = 10 * 60;               // CMD=81から、この時間以内にCMD=86が来なければ結果なし扱い（レート変動なし）
 const BATTLE_DISCONNECT_MULT  = 2;                           // 切断(クリアタイム0)の下がり幅の倍率
+const BATTLE_GOAL_LOSS_DIVISOR = 3;                          // ゴールして負けた場合、下がり幅をこの数で割る
 const BATTLE_TIE_GAIN_MULT    = 0.5;                         // 同時ゴールの勝者の上がり幅の倍率
 const BATTLE_MAX_PLAYERS      = 8;                           // 1ルームの最大人数（不正な人数の弾き用）
 
@@ -2653,7 +2677,7 @@ async function getActiveBattleRoom(roomId) {
  *   ・正のtimeがいない、または勝者しかいない → 引き分け（レートも試合数も変えない）
  *   ・勝者 = 正のtimeの最小値の職人（同値は全員勝ち）。それ以外は負け
  *   ・勝者の上がり幅 = 各敗者との1対1の上がり幅(calcBattleDelta)の平均。同時ゴールなら1/2
- *   ・敗者の下がり幅 = 各勝者との1対1の下がり幅の平均。切断(time=0)なら2倍
+ *   ・敗者の下がり幅 = 各勝者との1対1の下がり幅の平均。切断(time=0)なら2倍、ゴールしていれば(time>0)3分の1
  *   ・10分経ってもCMD=86が来なかった場合（タイムアウト）、または結果が10分を過ぎて届いた場合は、
  *     結果なし扱いとしてレート・試合数とも変動なし（引き分けと同じ扱い）
  * 戻り値: { status: "settled", outcome: "normal"|"draw"|"timeout", players: [{author, rating, delta}] }
@@ -2727,6 +2751,7 @@ async function finishBattleRoom(roomId, results) {
       for (const l of losers) {
         let loss = Math.round(avg(winners.map(w => calcBattleDelta(before.get(w), before.get(l)).loss)));
         if (timeOf.get(l) === 0) loss *= BATTLE_DISCONNECT_MULT; // 切断のペナルティ
+        else if (timeOf.get(l) > 0) loss = Math.max(1, Math.round(loss / BATTLE_GOAL_LOSS_DIVISOR)); // ゴールした敗者は軽減
         after.set(l, clampBattleRating(before.get(l) - loss));
       }
     }
