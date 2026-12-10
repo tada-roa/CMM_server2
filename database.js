@@ -229,6 +229,17 @@ async function initDB() {
       PRIMARY KEY (bucket, username)
     );
 
+    -- パスワードログイン(CMD=54)に成功した「ユーザー名」と「職人名」の組。紫の判定で、今そのユーザー名を使っている職人を
+    -- 確実に知るために使う（パスワードで本人確認済みの記録）。パスワード自体は保存しない
+    CREATE TABLE IF NOT EXISTS maker_login_records (
+      username      TEXT   NOT NULL,
+      author        TEXT   NOT NULL,
+      last_login_at BIGINT NOT NULL,            -- 最後にログインに成功したUNIX秒
+      login_count   INT    NOT NULL DEFAULT 1,
+      PRIMARY KEY (username, author)
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_login_records_username ON maker_login_records(username, last_login_at DESC);
+
     -- 管理ページで設定する「使用不可CMD」
     CREATE TABLE IF NOT EXISTS disabled_cmds (
       cmd        INT     PRIMARY KEY,
@@ -2002,13 +2013,50 @@ async function cleanupOldOnlineTime() {
 async function findPurpleAuthor() {
   const list = await analyzePurpleCandidates(PURPLE_CANDIDATE_LIMIT);
   const hit = list.find(r => r.status === "eligible");
-  return hit ? { author: hit.chosenAuthor, username: hit.username, seconds: hit.seconds } : null;
+  return hit ? { author: hit.chosenAuthor, username: hit.username, seconds: hit.seconds, linkSource: hit.linkSource } : null;
+}
+
+// ── ユーザー名と職人名の紐づけ ──
+// 1) ログイン記録(maker_login_records)を最優先する。パスワードで本人確認済みなので「今そのユーザー名を使っているのはこの職人」と言える。
+//      ・有効期限: 最後のログインから PURPLE_LOGIN_VALID_DAYS 日
+//      ・1つのユーザー名で別々の職人にログインしていたら、最後にログインした職人
+//      ・ログイン記録がある場合は、その職人だけを紐づけとして使う（古い投稿コースなどは見ない）
+// 2) ログイン記録がなければ、これまで通り「投稿したコース」と「本登録」から探す。
+//      ・投稿コースは、期限内のものだけを使う（別人が同じユーザー名を使っている可能性があるため）。
+//        期限: デフォルト名(player + 4桁)は30日、自分で付けた名前は365日
+//      ・本登録(maker_accounts, 本登録済み)は期限なし
+const PURPLE_LOGIN_VALID_DAYS = 90;
+const PURPLE_COURSE_VALID_DAYS_DEFAULT_NAME = 30;
+const PURPLE_COURSE_VALID_DAYS_CUSTOM_NAME = 365;
+const DEFAULT_USERNAME_RE = /^player[0-9]{4}$/i;
+
+function purpleCourseValidDays(username) {
+  return DEFAULT_USERNAME_RE.test(username) ? PURPLE_COURSE_VALID_DAYS_DEFAULT_NAME : PURPLE_COURSE_VALID_DAYS_CUSTOM_NAME;
+}
+
+/** パスワードログイン(CMD=54)に成功したときに、ユーザー名と職人名の組を記録する */
+async function recordMakerLogin(username, author) {
+  await pool.query(
+    `INSERT INTO maker_login_records (username, author, last_login_at, login_count)
+     VALUES ($1, $2, EXTRACT(EPOCH FROM NOW())::BIGINT, 1)
+     ON CONFLICT (username, author)
+     DO UPDATE SET last_login_at = EXCLUDED.last_login_at, login_count = maker_login_records.login_count + 1`,
+    [username, author]
+  );
+}
+
+/** 有効期限を過ぎたログイン記録を削除する（期限の2倍を過ぎたもの） */
+async function cleanupOldLoginRecords() {
+  const cutoff = Math.floor(Date.now() / 1000) - PURPLE_LOGIN_VALID_DAYS * 2 * 24 * 60 * 60;
+  await pool.query("DELETE FROM maker_login_records WHERE last_login_at < $1", [cutoff]);
 }
 
 /**
  * オンライン時間が長い順に、各ユーザー名が紫の対象になれるかを調べる（findPurpleAuthor と管理ページの候補表示で共通）。
- * 戻り値(長い順): [{ rank, username, seconds, authors: [紐づく職人名...], chosenAuthor, officialAuthors: [...],
- *                  status: "eligible"(対象) | "no_author"(投稿も職人登録もない) | "official"(公式職人が紐づく) }]
+ * 戻り値(長い順): [{ rank, username, seconds, authors: [紐づく職人名...], authorCourses, chosenAuthor, officialAuthors,
+ *                  linkSource: "login"(ログイン記録) | "fallback"(投稿コース・本登録) | null,
+ *                  lastLoginAt, isDefaultName, validDays(投稿コースの有効日数),
+ *                  status: "eligible"(対象) | "official"(公式職人が紐づく) | "stale"(投稿が古く紐づけできない) | "no_author"(投稿も職人登録もログインもない) }]
  * このうち最初の "eligible" が紫に選ばれる。
  */
 async function analyzePurpleCandidates(limit) {
@@ -2016,10 +2064,27 @@ async function analyzePurpleCandidates(limit) {
   const names = ranking.map(r => r.username).filter(Boolean);
   if (names.length === 0) return [];
 
-  const [courseRes, acctRes, officialRes] = await Promise.all([
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMin = minutesSince2000();
+  const cutoffs = names.map(u => nowMin - purpleCourseValidDays(u) * 24 * 60);
+
+  const [loginRes, courseRes, acctRes, officialRes] = await Promise.all([
     pool.query(
-      `SELECT username, author, COUNT(*) AS cnt, MAX(posted_at) AS last_at
-       FROM courses WHERE username = ANY($1::text[]) GROUP BY username, author`, [names]
+      `SELECT DISTINCT ON (r.username) r.username, r.author, r.last_login_at
+       FROM maker_login_records r
+       JOIN maker_accounts a ON a.author = r.author AND a.status = 'confirmed'
+       WHERE r.username = ANY($1::text[]) AND r.last_login_at >= $2
+       ORDER BY r.username, r.last_login_at DESC, r.author`,
+      [names, nowSec - PURPLE_LOGIN_VALID_DAYS * 24 * 60 * 60]
+    ),
+    pool.query(
+      `SELECT c.username, c.author,
+              COUNT(*) FILTER (WHERE c.posted_at >= t.cutoff)       AS valid_cnt,
+              MAX(c.posted_at) FILTER (WHERE c.posted_at >= t.cutoff) AS last_at
+       FROM unnest($1::text[], $2::bigint[]) AS t(u, cutoff)
+       JOIN courses c ON c.username = t.u
+       GROUP BY c.username, c.author`,
+      [names, cutoffs]
     ),
     pool.query(
       `SELECT username, author, created_at
@@ -2029,51 +2094,62 @@ async function analyzePurpleCandidates(limit) {
   ]);
   const officialSet = new Set(officialRes.rows.map(r => r.name));
 
-  // ユーザー名ごとに、紐づく職人名（投稿したコースの職人名 + 本登録した職人名）と、そのコース数・最終投稿・登録日時
+  const loginByUser = new Map(loginRes.rows.map(r => [r.username, { author: r.author, at: parseInt(r.last_login_at, 10) }]));
   const byUser = new Map();
   const entryOf = u => {
     let v = byUser.get(u);
-    if (!v) { v = { authors: new Set(), courses: new Map(), accounts: new Map() }; byUser.set(u, v); }
+    if (!v) { v = { hasCourse: false, courses: new Map(), accounts: new Map() }; byUser.set(u, v); }
     return v;
   };
   for (const r of courseRes.rows) {
     const v = entryOf(r.username);
-    v.authors.add(r.author);
-    v.courses.set(r.author, { count: parseInt(r.cnt, 10) || 0, ts: parseInt(r.last_at, 10) || 0 });
+    v.hasCourse = true;                                       // 期限を過ぎたものも含めて、投稿の記録がある
+    const count = parseInt(r.valid_cnt, 10) || 0;
+    if (count > 0) v.courses.set(r.author, { count, ts: parseInt(r.last_at, 10) || 0 });
   }
-  for (const r of acctRes.rows) {
-    const v = entryOf(r.username);
-    v.authors.add(r.author);
-    v.accounts.set(r.author, parseInt(r.created_at, 10) || 0);
-  }
-
-  // 複数の職人名があるときは、コースの投稿数が最も多い職人名を選ぶ。
-  // 同数なら最後に投稿した職人名、それも同じなら新しく本登録した職人名、最後は職人名の順。
-  const authorStats = v => [...v.authors].map(a => ({
-    author: a,
-    courses: v.courses.get(a)?.count || 0,
-    postedAt: v.courses.get(a)?.ts || 0,
-    registeredAt: v.accounts.get(a) || 0,
-  })).sort((x, y) =>
-    y.courses - x.courses || y.postedAt - x.postedAt || y.registeredAt - x.registeredAt ||
-    (x.author < y.author ? -1 : x.author > y.author ? 1 : 0));
+  for (const r of acctRes.rows) entryOf(r.username).accounts.set(r.author, parseInt(r.created_at, 10) || 0);
 
   return ranking.map((r, i) => {
-    const v = byUser.get(r.username);
-    const stats = v ? authorStats(v) : [];
+    const v = byUser.get(r.username) || { hasCourse: false, courses: new Map(), accounts: new Map() };
+    const login = loginByUser.get(r.username);
+    const courseCount = a => v.courses.get(a)?.count || 0;
+
+    let linkSource = null, stats = [];
+    if (login) {
+      linkSource = "login";                                   // ログイン記録があれば、その職人だけ
+      stats = [{ author: login.author, courses: courseCount(login.author) }];
+    } else {
+      const authors = new Set([...v.courses.keys(), ...v.accounts.keys()]);
+      if (authors.size > 0) linkSource = "fallback";
+      // 複数の職人名があるときは、コースの投稿数が最も多い職人名。同数なら最後に投稿した職人名、
+      // それも同じなら新しく本登録した職人名、最後は職人名の順。
+      stats = [...authors].map(a => ({
+        author: a,
+        courses: courseCount(a),
+        postedAt: v.courses.get(a)?.ts || 0,
+        registeredAt: v.accounts.get(a) || 0,
+      })).sort((x, y) =>
+        y.courses - x.courses || y.postedAt - x.postedAt || y.registeredAt - x.registeredAt ||
+        (x.author < y.author ? -1 : x.author > y.author ? 1 : 0));
+    }
+
     const authors = stats.map(s => s.author);
     const officialAuthors = authors.filter(a => officialSet.has(a));
     let status = "eligible";
-    if (authors.length === 0) status = "no_author";                 // 投稿も職人登録もしていない
-    else if (officialAuthors.length > 0) status = "official";       // 1つでも公式なら飛ばす
+    if (authors.length === 0) status = v.hasCourse ? "stale" : "no_author";
+    else if (officialAuthors.length > 0) status = "official";  // 1つでも公式なら飛ばす
     return {
       rank: i + 1,
       username: r.username,
       seconds: r.seconds,
-      authors,                                                       // コース数が多い順
+      authors,
       authorCourses: stats.map(s => ({ author: s.author, courses: s.courses })),
       officialAuthors,
       chosenAuthor: stats.length ? stats[0].author : null,
+      linkSource,
+      lastLoginAt: login ? login.at : null,
+      isDefaultName: DEFAULT_USERNAME_RE.test(r.username),
+      validDays: purpleCourseValidDays(r.username),
       status,
     };
   });
@@ -2414,6 +2490,24 @@ async function getBattleRankingAll(limit) {
     [limit]
   );
   return rows.map(r => ({ author: r.author, wins: r.wins, rating: r.rating }));
+}
+
+
+/**
+ * バトルの試合数（CMD=90の統計用）。weekly=直近1週間の試合数、allTime=全期間の試合数。
+ * 全期間は、試合履歴(battle_matches)が古いものから消えるため、各職人の試合数(battle_stats.matches)の合計÷2で数える
+ * （1試合で2人の試合数が1ずつ増えるため）。
+ */
+async function getBattleCounts() {
+  const since = Math.floor(Date.now() / 1000) - BATTLE_WEEK_SECONDS;
+  const { rows } = await pool.query(
+    `SELECT (SELECT COUNT(*) FROM battle_matches WHERE played_at >= $1)  AS weekly,
+            (SELECT COALESCE(SUM(matches), 0) FROM battle_stats)         AS matches_sum`,
+    [since]
+  );
+  const weekly = parseInt(rows[0].weekly, 10) || 0;
+  const allTime = Math.max(Math.round((parseInt(rows[0].matches_sum, 10) || 0) / 2), weekly);
+  return { weekly, allTime };
 }
 
 /** 古い試合履歴を削除する（週間ランキングには7日分あればよい。DB容量対策） */
@@ -2940,14 +3034,14 @@ module.exports = {
   purgeDuplicateLikes, autoPurgeDuplicateLikes,
   listIncidentDeletedLikes, restoreDeletedLikes, cleanupOldDeletedLikes,
   resetAuthorLikes, getIncidentBaseCounts,
-  addOnlineTime, getOnlineTimeRanking, cleanupOldOnlineTime, findPurpleAuthor, analyzePurpleCandidates, computeAuthorColors,
+  addOnlineTime, getOnlineTimeRanking, cleanupOldOnlineTime, findPurpleAuthor, analyzePurpleCandidates, computeAuthorColors, recordMakerLogin, cleanupOldLoginRecords,
   loadOnlinePeaks, trackOnlinePeak, getOnlinePeaks, cleanupOldOnlinePeaks,
   countWeeklyActiveUsers, countRegisteredMakers,
   getBattleRank, getOnlineMakerInfo, recordBattleResult, calcBattleRatings, calcBattleDelta,
   BATTLE_MAX_PLAYERS, startBattleRoom, getBattleRoomInfo, getActiveBattleRoom, finishBattleRoom, settleExpiredBattleRooms, cleanupOldBattleRooms,
   recordAuthentication, getUnauthenticatedAuthors, cleanupOldBattleAuth, BATTLE_AUTH_VALID_SECONDS,
   getServerSetting, setServerSetting,
-  getBattleRankingWeek, getBattleRankingAll, cleanupOldBattleMatches,
+  getBattleRankingWeek, getBattleRankingAll, cleanupOldBattleMatches, getBattleCounts,
   countNonAirBlocks, judgeUnjudgedCourses, applySelectableThreshold,
   pickRandomSelectableCourse, getBattleRoomCourse, peekBattleRoomCourse, pruneBattleRoomCourses,
 };

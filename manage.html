@@ -798,6 +798,12 @@
     }
 
     // 優先順位で別の色になる場合の補足
+    function colorsLinkBasis(c) {
+      if (c.linkSource === "login") return `ログイン記録（最終 ${new Date(c.lastLoginAt * 1000).toLocaleString("ja-JP")}）`;
+      if (c.linkSource === "fallback") return `投稿コース・本登録（${c.isDefaultName ? "デフォルト名" : "自分の名前"}: 投稿は${c.validDays}日以内）`;
+      return "-";
+    }
+
     function colorsEffectiveNote(own, effective) {
       if (own === effective) return "";
       const label = { official: "公式のため青で表示", purple: "紫が優先されるため紫で表示" }[effective];
@@ -808,7 +814,7 @@
       let rows = "";
       if (d.purple) {
         rows += `<tr><td>${colorsBadge("purple")}</td><td>${escapeHtml(d.purple.author)}</td>
-          <td>ユーザー名 ${escapeHtml(d.purple.username)} ／ 直近1週間のオンライン ${colorsFmtDuration(d.purple.seconds)}（複数の職人名があるときは、コースの投稿数が最も多い職人名）${colorsEffectiveNote("purple", d.purple.effective)}</td></tr>`;
+          <td>ユーザー名 ${escapeHtml(d.purple.username)} ／ 直近1週間のオンライン ${colorsFmtDuration(d.purple.seconds)}／ 紐づけ: ${d.purple.linkSource === "login" ? "パスワードログインの記録" : "投稿コース・本登録"}${colorsEffectiveNote("purple", d.purple.effective)}</td></tr>`;
       } else {
         rows += `<tr><td>${colorsBadge("purple")}</td><td style="color:#64748b;">該当なし</td>
           <td class="color-note">条件を満たすユーザー名がいません（下の候補一覧で理由を確認できます）</td></tr>`;
@@ -833,11 +839,15 @@
           else verdict = `<span class="color-note">対象（次点）</span>`;
         } else if (c.status === "official") {
           verdict = `<span class="color-note">飛ばす（公式職人 ${c.officialAuthors.map(escapeHtml).join("、")} が紐づく）</span>`;
+        } else if (c.status === "stale") {
+          verdict = `<span class="color-note">飛ばす（${c.validDays}日以内の投稿がなく、ログイン記録もなし。同名の別人の可能性）</span>`;
         } else {
-          verdict = `<span class="color-note">飛ばす（投稿も職人登録もなし）</span>`;
+          verdict = `<span class="color-note">飛ばす（投稿も職人登録もログインもなし）</span>`;
         }
+        const basis = colorsLinkBasis(c);
         candRows += `<tr><td>${c.rank}</td><td>${escapeHtml(c.username)}</td><td>${colorsFmtDuration(c.seconds)}</td>
-          <td>${c.authorCourses.length ? c.authorCourses.map(a => `${escapeHtml(a.author)}（${a.courses}コース）`).join("、") : "-"}</td><td>${verdict}</td></tr>`;
+          <td>${c.authorCourses.length ? c.authorCourses.map(a => c.linkSource === "login" ? escapeHtml(a.author) : `${escapeHtml(a.author)}（${a.courses}コース）`).join("、") : "-"}</td>
+          <td class="color-note">${basis}</td><td>${verdict}</td></tr>`;
       }
 
       document.getElementById("colors-body").innerHTML = `
@@ -849,7 +859,7 @@
           <summary>紫の候補（直近1週間のオンライン時間 上位20のユーザー名）</summary>
           ${d.candidates.length
             ? `<div class="table-wrap"><table>
-                <thead><tr><th>順位</th><th>ユーザー名</th><th>オンライン時間</th><th>紐づく職人名（コース数が多い順）</th><th>判定</th></tr></thead>
+                <thead><tr><th>順位</th><th>ユーザー名</th><th>オンライン時間</th><th>紐づく職人名（コース数が多い順）</th><th>紐づけの根拠</th><th>判定</th></tr></thead>
                 <tbody>${candRows}</tbody>
               </table></div>`
             : `<div class="empty">直近1週間のオンライン時間の記録がまだありません</div>`}

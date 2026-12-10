@@ -1004,7 +1004,11 @@ async function handleRequest(s, setter, getOnlineUsers) {
       return;
     }
     const ok = await db.verifyMakerPassword(targetAuthor, password);
-    if (ok) recordLoginSuccess(username, targetAuthor); // CMD=2の認可用に記録（5分間有効）
+    if (ok) {
+      recordLoginSuccess(username, targetAuthor); // CMD=2の認可用に記録（5分間有効）
+      // 「このユーザー名は、この職人のもの」をDBに記録する（紫の判定用。パスワード自体は保存しない）
+      db.recordMakerLogin(username, targetAuthor).catch(e => console.error("ログイン記録の保存失敗:", e.message));
+    }
     await sendCloud(setter, randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(CMD.REGISTER_LOGIN) + encodeLen(ok ? 1 : 0));
     return;
   }
@@ -1075,6 +1079,9 @@ async function handleRequest(s, setter, getOnlineUsers) {
     const peaks = await db.getOnlinePeaks().catch(() => ({ dayPeak: 0, allPeak: 0 }));
     const weeklyActiveUsers = await db.countWeeklyActiveUsers(businessDay).catch(() => 0);
     const registeredMakers = await db.countRegisteredMakers().catch(() => 0);
+    const battleCounts = await db.getBattleCounts().catch(() => ({ weekly: 0, allTime: 0 }));
+    // サーバーバージョン: CMD=-10の定期送信と同じ値（server_settingsのserver_version）。未設定・整数でないときは0
+    const serverVersion = parseInt(await db.getServerSetting("server_version").catch(() => null), 10);
     const payload = encodeLenLen(parseInt(userId))
       + encodeLen(CMD.GET_STATS)
       + encodeLen(parseInt(stats.total_courses))
@@ -1089,7 +1096,10 @@ async function handleRequest(s, setter, getOnlineUsers) {
       + encodeLen(Math.max(peaks.dayPeak || 0, onlineNow))   // 本日(営業日)の最大同接数
       + encodeLen(Math.max(peaks.allPeak || 0, onlineNow))   // 全期間の最大同接数
       + encodeLen(weeklyActiveUsers || 0)                     // 週間アクティブユーザー数（直近7営業日）
-      + encodeLen(registeredMakers || 0);                     // 登録職人数
+      + encodeLen(registeredMakers || 0)                      // 登録職人数
+      + encodeLen(battleCounts.weekly || 0)                   // 週間バトル回数（直近7日間の試合数）
+      + encodeLen(battleCounts.allTime || 0)                  // 全期間バトル回数
+      + encodeLen(Number.isInteger(serverVersion) ? serverVersion : 0); // サーバーバージョン
     await sendCloud(setter, randomCloud(), payload);
     return;
   }
@@ -1426,7 +1436,7 @@ async function handleManageAPI(req, res) {
         ttlSeconds: AUTHOR_COLOR_CACHE_MS / 1000,
         official,
         purple: colors.purpleInfo
-          ? { author: colors.purpleInfo.author, username: colors.purpleInfo.username, seconds: colors.purpleInfo.seconds, effective: officialSet.has(colors.purpleInfo.author) ? "official" : "purple" }
+          ? { author: colors.purpleInfo.author, username: colors.purpleInfo.username, seconds: colors.purpleInfo.seconds, linkSource: colors.purpleInfo.linkSource, effective: officialSet.has(colors.purpleInfo.author) ? "official" : "purple" }
           : null,
         green: [...greenMap].map(([author, sources]) => ({ author, sources, effective: effective(author) })),
         candidates,
@@ -1882,8 +1892,10 @@ class CloudManager {
     }, 60 * 1000).unref();
     setInterval(() => {
       db.cleanupOldOnlineTime().catch(e => console.error("オンライン時間の古い記録の削除失敗:", e.message));
+      db.cleanupOldLoginRecords().catch(e => console.error("古いログイン記録の削除失敗:", e.message));
     }, 60 * 60 * 1000).unref();
     db.cleanupOldOnlineTime().catch(() => {});
+    db.cleanupOldLoginRecords().catch(() => {});
     console.log("📅 オンライン時間の記録: 1分ごと（直近1週間の合計が最長のユーザー名の職人を紫に）");
   }
 
