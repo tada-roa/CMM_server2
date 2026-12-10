@@ -76,6 +76,11 @@
     .log-detail .n-error { color: #fca5a5; }
     #live-online-list { font-family: monospace; font-size: 0.85rem; color: #cbd5e1; padding: 0.5rem 0; word-break: break-all; }
     details summary { cursor: pointer; font-size: 0.85rem; color: #94a3b8; margin-bottom: 0.5rem; }
+    /* ── 色付き職人一覧 ── */
+    .b-cblue { background: #1e3a8a; color: #93c5fd; }
+    .b-cpurple { background: #581c87; color: #d8b4fe; }
+    .b-cgreen { background: #14532d; color: #86efac; }
+    .color-note { font-size: 0.78rem; color: #94a3b8; }
   </style>
 </head>
 <body>
@@ -193,6 +198,21 @@
           <tbody id="fraud-tbody"></tbody>
         </table>
       </div>
+    </div>
+
+    <!-- 色付き職人一覧 -->
+    <div class="card wide">
+      <h2>🎨 色付き職人一覧</h2>
+      <p style="font-size:0.85rem;color:#94a3b8;margin-bottom:0.75rem;">
+        ゲームへ送っている職人名の色（青=公式 / 紫=直近1週間のオンライン時間が最長のユーザー名の職人 / 緑=各ランキング1位の職人）です。
+        優先順位は 公式(青) &gt; 紫 &gt; 緑。紫と緑は一定時間ごとに更新されます。
+      </p>
+      <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+        <button class="btn-neutral" style="margin-top:0;width:auto;padding:0.5rem 1rem;" onclick="loadAuthorColors()">🔄 更新</button>
+        <span id="colors-updated" class="color-note"></span>
+      </div>
+      <div id="colors-msg" class="msg"></div>
+      <div id="colors-body"></div>
     </div>
 
     <!-- 職人のいいねを全てリセット -->
@@ -764,6 +784,88 @@
     }
 
 
+
+    // ── 色付き職人一覧 ──
+    function colorsFmtDuration(sec) {
+      const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60);
+      return `${h}時間${m}分`;
+    }
+
+    function colorsBadge(kind) {
+      const map = { official: ["b-cblue", "青（公式）"], purple: ["b-cpurple", "紫"], green: ["b-cgreen", "緑"] };
+      const [cls, label] = map[kind];
+      return `<span class="badge ${cls}">${label}</span>`;
+    }
+
+    // 優先順位で別の色になる場合の補足
+    function colorsEffectiveNote(own, effective) {
+      if (own === effective) return "";
+      const label = { official: "公式のため青で表示", purple: "紫が優先されるため紫で表示" }[effective];
+      return label ? ` <span class="color-note">（${label}）</span>` : "";
+    }
+
+    function renderAuthorColors(d) {
+      let rows = "";
+      if (d.purple) {
+        rows += `<tr><td>${colorsBadge("purple")}</td><td>${escapeHtml(d.purple.author)}</td>
+          <td>ユーザー名 ${escapeHtml(d.purple.username)} ／ 直近1週間のオンライン ${colorsFmtDuration(d.purple.seconds)}（複数の職人名があるときは、コースの投稿数が最も多い職人名）${colorsEffectiveNote("purple", d.purple.effective)}</td></tr>`;
+      } else {
+        rows += `<tr><td>${colorsBadge("purple")}</td><td style="color:#64748b;">該当なし</td>
+          <td class="color-note">条件を満たすユーザー名がいません（下の候補一覧で理由を確認できます）</td></tr>`;
+      }
+      if (d.green.length === 0) {
+        rows += `<tr><td>${colorsBadge("green")}</td><td style="color:#64748b;">該当なし</td><td class="color-note">各ランキングに1位の職人がいません</td></tr>`;
+      }
+      for (const g of d.green) {
+        rows += `<tr><td>${colorsBadge("green")}</td><td>${escapeHtml(g.author)}</td>
+          <td>${g.sources.map(s => escapeHtml(s) + "1位").join("、")}${colorsEffectiveNote("green", g.effective)}</td></tr>`;
+      }
+      for (const name of d.official) {
+        rows += `<tr><td>${colorsBadge("official")}</td><td>${escapeHtml(name)}</td><td>公式職人</td></tr>`;
+      }
+
+      let candRows = "";
+      let picked = false;
+      for (const c of d.candidates) {
+        let verdict;
+        if (c.status === "eligible") {
+          if (!picked) { picked = true; verdict = `<span class="badge b-cpurple">紫に採用</span>`; }
+          else verdict = `<span class="color-note">対象（次点）</span>`;
+        } else if (c.status === "official") {
+          verdict = `<span class="color-note">飛ばす（公式職人 ${c.officialAuthors.map(escapeHtml).join("、")} が紐づく）</span>`;
+        } else {
+          verdict = `<span class="color-note">飛ばす（投稿も職人登録もなし）</span>`;
+        }
+        candRows += `<tr><td>${c.rank}</td><td>${escapeHtml(c.username)}</td><td>${colorsFmtDuration(c.seconds)}</td>
+          <td>${c.authorCourses.length ? c.authorCourses.map(a => `${escapeHtml(a.author)}（${a.courses}コース）`).join("、") : "-"}</td><td>${verdict}</td></tr>`;
+      }
+
+      document.getElementById("colors-body").innerHTML = `
+        <div class="table-wrap"><table>
+          <thead><tr><th>色</th><th>職人名</th><th>理由</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>
+        <details style="margin-top:1rem;" ${d.purple ? "" : "open"}>
+          <summary>紫の候補（直近1週間のオンライン時間 上位20のユーザー名）</summary>
+          ${d.candidates.length
+            ? `<div class="table-wrap"><table>
+                <thead><tr><th>順位</th><th>ユーザー名</th><th>オンライン時間</th><th>紐づく職人名（コース数が多い順）</th><th>判定</th></tr></thead>
+                <tbody>${candRows}</tbody>
+              </table></div>`
+            : `<div class="empty">直近1週間のオンライン時間の記録がまだありません</div>`}
+        </details>`;
+    }
+
+    async function loadAuthorColors() {
+      const data = await apiGet("/api/author-colors", "colors-msg");
+      if (!data) return;
+      if (!data.ok) { showMsg("colors-msg", data.error || "エラーが発生しました", false); return; }
+      document.getElementById("colors-msg").className = "msg";
+      renderAuthorColors(data);
+      document.getElementById("colors-updated").textContent =
+        data.cachedAt ? `紫・緑の集計時刻: ${new Date(data.cachedAt).toLocaleTimeString("ja-JP")}（${data.ttlSeconds}秒ごとに更新）` : "";
+    }
+
     // ── 職人のいいねを全てリセット ──
     // まず件数だけ確認(dryRun)し、確認ダイアログを出してから実行する。復元は「不正いいね自動検知履歴」から行う。
     async function resetAuthorLikes(author, msgId) {
@@ -1289,6 +1391,7 @@
     });
 
     liveStart();
+    if (getAuth()) loadAuthorColors(); // パスワード入力済みなら、色付き職人一覧も自動で読み込む
   </script>
 </body>
 </html>

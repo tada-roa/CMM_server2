@@ -372,7 +372,7 @@ async function sendEncodedItems(setter, userId, cmd, items) {
 //   紫・緑の対象は DB から求めて AUTHOR_COLOR_CACHE_MS の間キャッシュする（送信のたびには集計しない）
 const AUTHOR_COLOR = { NORMAL: 0, OFFICIAL: 1, GREEN: 2, PURPLE: 5 };
 const AUTHOR_COLOR_CACHE_MS = 60 * 1000;
-let authorColorCache = { at: 0, purple: null, green: new Set() };
+let authorColorCache = { at: 0, purple: null, purpleInfo: null, green: new Set(), greenSources: {} };
 let authorColorPromise = null;
 
 async function getAuthorColors() {
@@ -382,7 +382,7 @@ async function getAuthorColors() {
       .then(c => {
         const before = `${authorColorCache.purple}|${[...authorColorCache.green].sort().join(",")}`;
         const purpleAuthor = c.purple ? c.purple.author : null;
-        authorColorCache = { at: Date.now(), purple: purpleAuthor, green: c.green };
+        authorColorCache = { at: Date.now(), purple: purpleAuthor, purpleInfo: c.purple, green: c.green, greenSources: c.greenSources };
         const after = `${purpleAuthor}|${[...c.green].sort().join(",")}`;
         if (before !== after) {
           console.log(`🎨 職人名の色の対象を更新: 紫=${purpleAuthor ? `${purpleAuthor}(ユーザー名=${c.purple.username}, ${Math.round(c.purple.seconds / 60)}分)` : "なし"} / 緑=${JSON.stringify(c.greenSources)}`);
@@ -1398,6 +1398,45 @@ async function handleManageAPI(req, res) {
         res.end(JSON.stringify({ error: e.message }));
       }
     });
+    return;
+  }
+
+  // GET /api/author-colors (色付き職人一覧: 公式(青)・紫・緑の職人と、紫の候補(直近1週間のオンライン時間の上位))
+  //   紫・緑は、ゲームへ送っている色と同じキャッシュ(AUTHOR_COLOR_CACHE_MS)の内容。
+  if (req.method === "GET" && pathname === "/api/author-colors") {
+    try {
+      const colors = await getAuthorColors();
+      const [officialRes, candidates] = await Promise.all([
+        db.pool.query("SELECT name FROM official_makers ORDER BY name"),
+        db.analyzePurpleCandidates(20),
+      ]);
+      const official = officialRes.rows.map(r => r.name);
+      const officialSet = new Set(official);
+      // 実際に送られる色（公式 > 紫 > 緑）
+      const effective = a => officialSet.has(a) ? "official" : (colors.purple === a ? "purple" : "green");
+
+      const greenMap = new Map(); // author -> [ランキング名...]
+      for (const [name, author] of Object.entries(colors.greenSources || {})) {
+        if (!greenMap.has(author)) greenMap.set(author, []);
+        greenMap.get(author).push(name);
+      }
+      const body = {
+        ok: true,
+        cachedAt: colors.at,
+        ttlSeconds: AUTHOR_COLOR_CACHE_MS / 1000,
+        official,
+        purple: colors.purpleInfo
+          ? { author: colors.purpleInfo.author, username: colors.purpleInfo.username, seconds: colors.purpleInfo.seconds, effective: officialSet.has(colors.purpleInfo.author) ? "official" : "purple" }
+          : null,
+        green: [...greenMap].map(([author, sources]) => ({ author, sources, effective: effective(author) })),
+        candidates,
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    } catch (e) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: e.message }));
+    }
     return;
   }
 

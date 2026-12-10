@@ -1995,17 +1995,30 @@ async function cleanupOldOnlineTime() {
  *   ・投稿したコース(courses.username)か、職人登録(maker_accounts, 本登録済みのもの)で職人名がわかるユーザー名だけが対象
  *     （どちらもないユーザー名は飛ばす）
  *   ・そのユーザー名に紐づく職人名のうち1つでも公式(official_makers)なら飛ばす
- *   ・職人名が複数あるときは、本登録した職人名（複数なら新しい登録）を優先し、なければ最後に投稿したコースの職人名にする
+ *   ・職人名が複数あるときは、そのユーザー名でコースを一番多く投稿している職人名にする
+ *     （同数なら最後に投稿した職人名、コースがなければ新しく本登録した職人名）
  * 戻り値: { author, username, seconds } / 該当なしは null
  */
 async function findPurpleAuthor() {
-  const ranking = await getOnlineTimeRanking(PURPLE_CANDIDATE_LIMIT);
+  const list = await analyzePurpleCandidates(PURPLE_CANDIDATE_LIMIT);
+  const hit = list.find(r => r.status === "eligible");
+  return hit ? { author: hit.chosenAuthor, username: hit.username, seconds: hit.seconds } : null;
+}
+
+/**
+ * オンライン時間が長い順に、各ユーザー名が紫の対象になれるかを調べる（findPurpleAuthor と管理ページの候補表示で共通）。
+ * 戻り値(長い順): [{ rank, username, seconds, authors: [紐づく職人名...], chosenAuthor, officialAuthors: [...],
+ *                  status: "eligible"(対象) | "no_author"(投稿も職人登録もない) | "official"(公式職人が紐づく) }]
+ * このうち最初の "eligible" が紫に選ばれる。
+ */
+async function analyzePurpleCandidates(limit) {
+  const ranking = await getOnlineTimeRanking(limit);
   const names = ranking.map(r => r.username).filter(Boolean);
-  if (names.length === 0) return null;
+  if (names.length === 0) return [];
 
   const [courseRes, acctRes, officialRes] = await Promise.all([
     pool.query(
-      `SELECT username, author, MAX(posted_at) AS last_at
+      `SELECT username, author, COUNT(*) AS cnt, MAX(posted_at) AS last_at
        FROM courses WHERE username = ANY($1::text[]) GROUP BY username, author`, [names]
     ),
     pool.query(
@@ -2016,32 +2029,54 @@ async function findPurpleAuthor() {
   ]);
   const officialSet = new Set(officialRes.rows.map(r => r.name));
 
+  // ユーザー名ごとに、紐づく職人名（投稿したコースの職人名 + 本登録した職人名）と、そのコース数・最終投稿・登録日時
   const byUser = new Map();
   const entryOf = u => {
     let v = byUser.get(u);
-    if (!v) { v = { authors: new Set(), account: null, course: null }; byUser.set(u, v); }
+    if (!v) { v = { authors: new Set(), courses: new Map(), accounts: new Map() }; byUser.set(u, v); }
     return v;
   };
   for (const r of courseRes.rows) {
     const v = entryOf(r.username);
     v.authors.add(r.author);
-    const ts = parseInt(r.last_at, 10) || 0;
-    if (!v.course || ts > v.course.ts) v.course = { author: r.author, ts };
+    v.courses.set(r.author, { count: parseInt(r.cnt, 10) || 0, ts: parseInt(r.last_at, 10) || 0 });
   }
   for (const r of acctRes.rows) {
     const v = entryOf(r.username);
     v.authors.add(r.author);
-    const ts = parseInt(r.created_at, 10) || 0;
-    if (!v.account || ts > v.account.ts) v.account = { author: r.author, ts };
+    v.accounts.set(r.author, parseInt(r.created_at, 10) || 0);
   }
 
-  for (const r of ranking) {
+  // 複数の職人名があるときは、コースの投稿数が最も多い職人名を選ぶ。
+  // 同数なら最後に投稿した職人名、それも同じなら新しく本登録した職人名、最後は職人名の順。
+  const authorStats = v => [...v.authors].map(a => ({
+    author: a,
+    courses: v.courses.get(a)?.count || 0,
+    postedAt: v.courses.get(a)?.ts || 0,
+    registeredAt: v.accounts.get(a) || 0,
+  })).sort((x, y) =>
+    y.courses - x.courses || y.postedAt - x.postedAt || y.registeredAt - x.registeredAt ||
+    (x.author < y.author ? -1 : x.author > y.author ? 1 : 0));
+
+  return ranking.map((r, i) => {
     const v = byUser.get(r.username);
-    if (!v || v.authors.size === 0) continue;                      // 投稿も職人登録もしていない
-    if ([...v.authors].some(a => officialSet.has(a))) continue;    // 1つでも公式なら飛ばす
-    return { author: (v.account || v.course).author, username: r.username, seconds: r.seconds };
-  }
-  return null;
+    const stats = v ? authorStats(v) : [];
+    const authors = stats.map(s => s.author);
+    const officialAuthors = authors.filter(a => officialSet.has(a));
+    let status = "eligible";
+    if (authors.length === 0) status = "no_author";                 // 投稿も職人登録もしていない
+    else if (officialAuthors.length > 0) status = "official";       // 1つでも公式なら飛ばす
+    return {
+      rank: i + 1,
+      username: r.username,
+      seconds: r.seconds,
+      authors,                                                       // コース数が多い順
+      authorCourses: stats.map(s => ({ author: s.author, courses: s.courses })),
+      officialAuthors,
+      chosenAuthor: stats.length ? stats[0].author : null,
+      status,
+    };
+  });
 }
 
 /**
@@ -2905,7 +2940,7 @@ module.exports = {
   purgeDuplicateLikes, autoPurgeDuplicateLikes,
   listIncidentDeletedLikes, restoreDeletedLikes, cleanupOldDeletedLikes,
   resetAuthorLikes, getIncidentBaseCounts,
-  addOnlineTime, getOnlineTimeRanking, cleanupOldOnlineTime, findPurpleAuthor, computeAuthorColors,
+  addOnlineTime, getOnlineTimeRanking, cleanupOldOnlineTime, findPurpleAuthor, analyzePurpleCandidates, computeAuthorColors,
   loadOnlinePeaks, trackOnlinePeak, getOnlinePeaks, cleanupOldOnlinePeaks,
   countWeeklyActiveUsers, countRegisteredMakers,
   getBattleRank, getOnlineMakerInfo, recordBattleResult, calcBattleRatings, calcBattleDelta,
