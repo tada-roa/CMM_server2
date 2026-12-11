@@ -1411,6 +1411,43 @@ async function handleManageAPI(req, res) {
     return;
   }
 
+  // どのランキングにも載せない職人名の 一覧(GET) / 追加(POST) / 解除(POST -delete)
+  if (req.method === "GET" && pathname === "/api/ranking-excluded") {
+    try {
+      const names = await db.getRankingExcludedMakers();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, names }));
+    } catch (e) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+  if (req.method === "POST" && (pathname === "/api/ranking-excluded" || pathname === "/api/ranking-excluded-delete")) {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", async () => {
+      try {
+        const name = String(JSON.parse(body).name || "").trim();
+        if (!name) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "職人名は必須です" }));
+          return;
+        }
+        const ok = pathname.endsWith("-delete")
+          ? await db.removeRankingExcludedMaker(name)
+          : await db.addRankingExcludedMaker(name);
+        authorColorCache.at = 0; // ランキング1位(緑)をすぐに集計し直す
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok }));
+      } catch (e) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
+    return;
+  }
+
   // GET /api/author-colors (色付き職人一覧: 公式(青)・紫・緑の職人と、紫の候補(直近1週間のオンライン時間の上位))
   //   紫・緑は、ゲームへ送っている色と同じキャッシュ(AUTHOR_COLOR_CACHE_MS)の内容。
   if (req.method === "GET" && pathname === "/api/author-colors") {

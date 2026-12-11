@@ -200,6 +200,21 @@
       </div>
     </div>
 
+    <!-- ランキングに載せない職人 -->
+    <div class="card wide">
+      <h2>🙈 ランキングに載せない職人</h2>
+      <p style="font-size:0.85rem;color:#94a3b8;margin-bottom:0.75rem;">
+        登録した職人は、コース・職人・バトルの各ランキング（週間／全期間）に載りません。レートや成績はそのまま残ります。
+      </p>
+      <input type="text" id="excluded-name" placeholder="職人名（完全一致）">
+      <div style="display:flex;gap:0.5rem;">
+        <button class="btn-warn" onclick="addExcluded()">追加</button>
+        <button class="btn-neutral" onclick="loadExcluded()">一覧を読み込む</button>
+      </div>
+      <div id="excluded-msg" class="msg"></div>
+      <div id="excluded-list"></div>
+    </div>
+
     <!-- 色付き職人一覧 -->
     <div class="card wide">
       <h2>🎨 色付き職人一覧</h2>
@@ -784,6 +799,46 @@
     }
 
 
+
+    // ── ランキングに載せない職人 ──
+    async function loadExcluded() {
+      const data = await apiGet("/api/ranking-excluded", "excluded-msg");
+      if (!data) return;
+      if (!data.ok) { showMsg("excluded-msg", data.error || "取得に失敗しました", false); return; }
+      const list = document.getElementById("excluded-list");
+      list.textContent = data.names.length ? "" : "登録されていません";
+      for (const name of data.names) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:0.5rem;";
+        const label = document.createElement("span");
+        label.textContent = name;
+        const btn = document.createElement("button");
+        btn.className = "btn-danger";
+        btn.style.width = "auto";
+        btn.textContent = "解除";
+        btn.onclick = () => removeExcluded(name);
+        row.append(label, btn);
+        list.append(row);
+      }
+    }
+
+    async function addExcluded() {
+      const name = document.getElementById("excluded-name").value.trim();
+      if (!name) { showMsg("excluded-msg", "職人名を入力してください", false); return; }
+      const data = await apiFetch("/api/ranking-excluded", { name, _msgId: "excluded-msg" });
+      if (!data) return;
+      if (data.error) { showMsg("excluded-msg", data.error, false); return; }
+      showMsg("excluded-msg", data.ok ? "追加しました" : "すでに登録されています", data.ok);
+      loadExcluded();
+    }
+
+    async function removeExcluded(name) {
+      const data = await apiFetch("/api/ranking-excluded-delete", { name, _msgId: "excluded-msg" });
+      if (!data) return;
+      if (data.error) { showMsg("excluded-msg", data.error, false); return; }
+      showMsg("excluded-msg", data.ok ? "解除しました" : "登録されていません", data.ok);
+      loadExcluded();
+    }
 
     // ── 色付き職人一覧 ──
     function colorsFmtDuration(sec) {

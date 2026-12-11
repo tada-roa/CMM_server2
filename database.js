@@ -68,6 +68,11 @@ async function initDB() {
       expires_at BIGINT  NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS ranking_excluded_makers (
+      name       TEXT    PRIMARY KEY,
+      added_at   BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
+    );
+
     CREATE TABLE IF NOT EXISTS official_makers (
       name       TEXT    PRIMARY KEY,
       added_at   BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
@@ -385,6 +390,22 @@ async function getRandomCourses(limit) {
   return rows;
 }
 
+// どのランキングにも載せない職人名（管理ページで設定）。col はSQL内の職人名の列
+const notExcluded = col => `NOT EXISTS (SELECT 1 FROM ranking_excluded_makers x WHERE x.name = ${col})`;
+
+async function getRankingExcludedMakers() {
+  const { rows } = await pool.query("SELECT name FROM ranking_excluded_makers ORDER BY added_at, name");
+  return rows.map(r => r.name);
+}
+async function addRankingExcludedMaker(name) {
+  const { rowCount } = await pool.query("INSERT INTO ranking_excluded_makers (name) VALUES ($1) ON CONFLICT (name) DO NOTHING", [name]);
+  return rowCount > 0;
+}
+async function removeRankingExcludedMaker(name) {
+  const { rowCount } = await pool.query("DELETE FROM ranking_excluded_makers WHERE name = $1", [name]);
+  return rowCount > 0;
+}
+
 async function getWeeklyRanking(limit) {
   const since = Math.floor(Date.now() / 1000) - 7 * 24 * 60 * 60;
   const { rows } = await pool.query(
@@ -393,6 +414,7 @@ async function getWeeklyRanking(limit) {
             COUNT(l.id) AS weekly_count
      FROM courses c
      LEFT JOIN likes l ON l.course_id = c.id AND l.created_at >= $1
+     WHERE ${notExcluded("c.author")}
      GROUP BY c.id
      ORDER BY weekly_count DESC, c.like_count DESC, c.play_count DESC
      LIMIT $2`,
@@ -403,7 +425,7 @@ async function getWeeklyRanking(limit) {
 
 async function getAllTimeRanking(limit) {
   const { rows } = await pool.query(
-    `SELECT ${INFO_COLS} FROM courses ORDER BY like_count DESC, play_count DESC LIMIT $1`, [limit]
+    `SELECT ${INFO_COLS} FROM courses WHERE ${notExcluded("courses.author")} ORDER BY like_count DESC, play_count DESC LIMIT $1`, [limit]
   );
   return rows;
 }
@@ -497,13 +519,14 @@ async function getMakerRankingWeek(limit) {
       `SELECT c.author, COUNT(l.id) AS weekly_likes
        FROM courses c
        JOIN likes l ON l.course_id = c.id AND l.created_at >= $1
+       WHERE ${notExcluded("c.author")}
        GROUP BY c.author`,
       [since]
     ),
     pool.query(
       `SELECT author, COUNT(*) AS weekly_courses, COALESCE(SUM(play_count), 0) AS weekly_plays
        FROM courses
-       WHERE posted_at >= $1
+       WHERE posted_at >= $1 AND ${notExcluded("courses.author")}
        GROUP BY author`,
       [sinceMinutes]
     ),
@@ -559,6 +582,7 @@ async function getMakerRankingAllTime(limit) {
               COUNT(*)                     AS course_count,
               MAX(posted_at)                AS latest_posted_at
        FROM courses
+       WHERE ${notExcluded("courses.author")}
        GROUP BY author`
     ),
     pool.query(`SELECT name FROM official_makers`),
@@ -2484,13 +2508,13 @@ async function getBattleRank(author, sinceSeconds = null) {
     ? `WITH ranked AS (
          SELECT author, ROW_NUMBER() OVER (ORDER BY ${BATTLE_RANK_ORDER}) AS rank
          FROM battle_stats
-         WHERE matches > 0
+         WHERE matches > 0 AND ${notExcluded("battle_stats.author")}
        )
        SELECT (SELECT rank FROM ranked WHERE author = $1) AS rank,
               (SELECT COUNT(*) FROM ranked)               AS total`
     : `WITH weekly AS (
          SELECT winner AS author, COUNT(*) AS wins
-         FROM battle_matches WHERE played_at >= $1::bigint
+         FROM battle_matches WHERE played_at >= $1::bigint AND ${notExcluded("battle_matches.winner")}
          GROUP BY winner
        ),
        ranked AS (
@@ -2513,7 +2537,7 @@ async function getBattleRankingWeek(limit) {
   const { rows } = await pool.query(
     `SELECT w.author, w.wins, COALESCE(s.rating, 0) AS rating
      FROM (SELECT winner AS author, COUNT(*) AS wins
-           FROM battle_matches WHERE played_at >= $1
+           FROM battle_matches WHERE played_at >= $1 AND ${notExcluded("battle_matches.winner")}
            GROUP BY winner) w
      LEFT JOIN battle_stats s ON s.author = w.author
      ORDER BY w.wins DESC, COALESCE(s.rating, 0) DESC, w.author ASC
@@ -2528,7 +2552,7 @@ async function getBattleRankingWeek(limit) {
 async function getBattleRankingAll(limit) {
   const { rows } = await pool.query(
     `SELECT author, wins, rating FROM battle_stats
-     WHERE matches > 0
+     WHERE matches > 0 AND ${notExcluded("battle_stats.author")}
      ORDER BY ${BATTLE_RANK_ORDER}
      LIMIT $1`,
     [limit]
@@ -3087,6 +3111,7 @@ module.exports = {
   BATTLE_MAX_PLAYERS, startBattleRoom, getBattleRoomInfo, getActiveBattleRoom, finishBattleRoom, settleExpiredBattleRooms, cleanupOldBattleRooms,
   recordAuthentication, getUnauthenticatedAuthors, cleanupOldBattleAuth, BATTLE_AUTH_VALID_SECONDS,
   getServerSetting, setServerSetting,
+  getRankingExcludedMakers, addRankingExcludedMaker, removeRankingExcludedMaker,
   getBattleRankingWeek, getBattleRankingAll, cleanupOldBattleMatches, getBattleCounts,
   countNonAirBlocks, judgeUnjudgedCourses, applySelectableThreshold,
   pickRandomSelectableCourse, getBattleRoomCourse, peekBattleRoomCourse, pruneBattleRoomCourses,
