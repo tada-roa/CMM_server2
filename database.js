@@ -390,7 +390,7 @@ async function getRandomCourses(limit) {
   return rows;
 }
 
-// どのランキングにも載せない職人名（管理ページで設定）。col はSQL内の職人名の列
+// 職人ランキング・バトルランキングに載せない職人名（管理ページで設定。コースランキングには載る）。col はSQL内の職人名の列
 const notExcluded = col => `NOT EXISTS (SELECT 1 FROM ranking_excluded_makers x WHERE x.name = ${col})`;
 
 async function getRankingExcludedMakers() {
@@ -414,7 +414,6 @@ async function getWeeklyRanking(limit) {
             COUNT(l.id) AS weekly_count
      FROM courses c
      LEFT JOIN likes l ON l.course_id = c.id AND l.created_at >= $1
-     WHERE ${notExcluded("c.author")}
      GROUP BY c.id
      ORDER BY weekly_count DESC, c.like_count DESC, c.play_count DESC
      LIMIT $2`,
@@ -425,7 +424,7 @@ async function getWeeklyRanking(limit) {
 
 async function getAllTimeRanking(limit) {
   const { rows } = await pool.query(
-    `SELECT ${INFO_COLS} FROM courses WHERE ${notExcluded("courses.author")} ORDER BY like_count DESC, play_count DESC LIMIT $1`, [limit]
+    `SELECT ${INFO_COLS} FROM courses ORDER BY like_count DESC, play_count DESC LIMIT $1`, [limit]
   );
   return rows;
 }

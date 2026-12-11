@@ -1411,7 +1411,7 @@ async function handleManageAPI(req, res) {
     return;
   }
 
-  // どのランキングにも載せない職人名の 一覧(GET) / 追加(POST) / 解除(POST -delete)
+  // 職人・バトルランキングに載せない職人名の 一覧(GET) / 追加(POST) / 解除(POST -delete)
   if (req.method === "GET" && pathname === "/api/ranking-excluded") {
     try {
       const names = await db.getRankingExcludedMakers();
