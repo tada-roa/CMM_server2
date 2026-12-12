@@ -88,12 +88,13 @@ const CMD = {
   DISABLED:     1001,   // 使用不可CMDを受信したときの返信
   NOT_ENCRYPTED: 409,   // 暗号化されていないと思われるパスワードを受信したときの返信
   BANNED:        400,   // 返信専用: BANされているユーザー名からのCMD=81/86を拒否したときの返信
+  PING:           -11,  // ping測定: 基礎データのみ（userId + CMD）のリクエストに、同じ基礎データだけの返信をすぐ返す（返信もCMD=-11）
   SERVER_VERSION: -10,  // 返信専用（定期送信）: サーバーバージョンを5秒おきに全クライアントへ通知する（userId=-1固定）
 };
 
 // 管理ページで使用不可に設定できるCMD（返信専用コードは除外）
 const KNOWN_CMDS = Object.fromEntries(
-  Object.entries(CMD).filter(([k]) => k !== "END_MARKER" && k !== "DISABLED" && k !== "NOT_ENCRYPTED" && k !== "GET_ONLINECOURSE_INFO" && k !== "SERVER_VERSION")
+  Object.entries(CMD).filter(([k]) => k !== "END_MARKER" && k !== "DISABLED" && k !== "NOT_ENCRYPTED" && k !== "GET_ONLINECOURSE_INFO" && k !== "SERVER_VERSION" && k !== "PING")
 );
 
 const SEND_INTERVAL = 120;
@@ -444,13 +445,18 @@ function encodeMakerRankRow(row, index, colors) {
 }
 
 // CMD=82,83共通: 順位(Len) + author(alphabet) + 勝利数(Len) + レート(Len) + 職人名の色(Len, 0=通常/1=青(公式)/2=緑/5=紫)
+//   + バトルのプレイ回数(Len、全期間) + 最終バトルプレイ時刻(LenLen、日本時間の年月日時分 例: 202607231230。一度もプレイしていなければ-1)
 //   CMD=82の勝利数は週間の勝利数、CMD=83の勝利数は全期間の勝利数
 function encodeBattleRankRow(row, index, ownerColor) {
   return encodeLen(index)
     + encodeAlphabet(row.author)
     + encodeLen(row.wins)
     + encodeLen(row.rating)
-    + encodeLen(ownerColor);
+    + encodeLen(ownerColor)
+    + encodeLen(row.playCount || 0)
+    + encodeLenLen(row.lastPlayedAt > 0
+      ? minutesToDateTimeInt(Math.floor((row.lastPlayedAt * 1000 - Date.UTC(2000, 0, 1)) / 60000))
+      : -1);
 }
 
 async function sendBattleRankingList(setter, userId, cmd, rows) {
@@ -854,7 +860,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
 
   // CMD=82: 週間バトルランキング / CMD=83: 全期間バトルランキング
   // リクエスト: 基礎データ + 最大件数(Len)
-  // 返信: CMD=16と同じく、1行ごとに 順位(Len) + 職人名(alphabet) + 勝利数(Len) + レート(Len) を並べて送り、最後にCMD=1000を送る
+  // 返信: CMD=16と同じく、1行ごとに 順位(Len) + 職人名(alphabet) + 勝利数(Len) + レート(Len) + 色(Len) + バトルのプレイ回数(Len) + 最終バトルプレイ時刻(LenLen) を並べて送り、最後にCMD=1000を送る
   if (cmd === CMD.BATTLE_RANK_WEEK || cmd === CMD.BATTLE_RANK_ALL) {
     const { value: limit } = decodeLen(s, pos);
     if (!isValidNum(limit) || limit <= 0) { console.warn("⚠️ 不正なlimit:", limit); return; }
@@ -1227,6 +1233,10 @@ async function isBypassUser(s, pos) {
   }
 }
 
+// CMD=-11 の連打対策: 同じuserIdからの受信を、この間隔(ms)より短いものは無視する
+const PING_MIN_INTERVAL_MS = 200;
+const lastPingAt = new Map(); // userId -> 最後に返信した時刻(ms)
+
 async function onMessage(name, value, setter, getOnlineUsers, meta = {}) {
   const s = String(value);
   if (!s || s.length < 3) return;
@@ -1237,6 +1247,16 @@ async function onMessage(name, value, setter, getOnlineUsers, meta = {}) {
     const isUpload = cmd === CMD.UPLOAD;
     if (!isUpload && !REQUEST_VARS.includes(name)) return;
     if (!userId || isNaN(parseInt(userId))) return;
+
+    // CMD=-11（ping測定）: DB確認もログ記録もせず、基礎データだけをすぐ返す
+    if (cmd === CMD.PING) {
+      const now = Date.now();
+      if (now - (lastPingAt.get(userId) || 0) < PING_MIN_INTERVAL_MS) return; // 連打は無視
+      if (lastPingAt.size > 1000) for (const [u, t] of lastPingAt) if (now - t > 10000) lastPingAt.delete(u);
+      lastPingAt.set(userId, now);
+      await setter(randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(CMD.PING));
+      return;
+    }
 
     // 管理ページのリアルタイム受信ログに載せる（ここを通ったものだけ＝実際に処理するリクエスト）
     entry = beginRequestLog({ s, name, userId, cmd, pos: p1, meta });

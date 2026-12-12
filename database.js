@@ -2534,7 +2534,9 @@ async function getBattleRank(author, sinceSeconds = null) {
 async function getBattleRankingWeek(limit) {
   const since = Math.floor(Date.now() / 1000) - BATTLE_WEEK_SECONDS;
   const { rows } = await pool.query(
-    `SELECT w.author, w.wins, COALESCE(s.rating, 0) AS rating
+    `SELECT w.author, w.wins, COALESCE(s.rating, 0) AS rating,
+            COALESCE(s.last_played_at, 0) AS last_played_at,
+            COALESCE(s.matches, 0) AS matches
      FROM (SELECT winner AS author, COUNT(*) AS wins
            FROM battle_matches WHERE played_at >= $1 AND ${notExcluded("battle_matches.winner")}
            GROUP BY winner) w
@@ -2543,20 +2545,27 @@ async function getBattleRankingWeek(limit) {
      LIMIT $2`,
     [since, limit]
   );
-  return rows.map(r => ({ author: r.author, wins: parseInt(r.wins, 10), rating: r.rating }));
+  return rows.map(r => ({
+    author: r.author, wins: parseInt(r.wins, 10), rating: r.rating,
+    playCount: parseInt(r.matches, 10), lastPlayedAt: parseInt(r.last_played_at, 10),
+  }));
 }
 
 // CMD=83: 全期間バトルランキング（レートが高い順。同じなら、勝利数が多い順 → 職人名順）
 // 1試合以上した職人だけが対象。勝利数は「全期間の勝利数」。
 async function getBattleRankingAll(limit) {
   const { rows } = await pool.query(
-    `SELECT author, wins, rating FROM battle_stats
+    `SELECT author, wins, rating, last_played_at, matches
+     FROM battle_stats
      WHERE matches > 0 AND ${notExcluded("battle_stats.author")}
      ORDER BY ${BATTLE_RANK_ORDER}
      LIMIT $1`,
     [limit]
   );
-  return rows.map(r => ({ author: r.author, wins: r.wins, rating: r.rating }));
+  return rows.map(r => ({
+    author: r.author, wins: r.wins, rating: r.rating,
+    playCount: parseInt(r.matches, 10), lastPlayedAt: parseInt(r.last_played_at, 10),
+  }));
 }
 
 
