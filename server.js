@@ -445,7 +445,7 @@ function encodeMakerRankRow(row, index, colors) {
 }
 
 // CMD=82,83共通: 順位(Len) + author(alphabet) + 勝利数(Len) + レート(Len) + 職人名の色(Len, 0=通常/1=青(公式)/2=緑/5=紫)
-//   + バトルのプレイ回数(Len、全期間) + 最終バトルプレイ時刻(LenLen、日本時間の年月日時分 例: 202607231230。一度もプレイしていなければ-1)
+//   + バトルのプレイ回数(Len。CMD=82は週間、CMD=83は全期間) + 最終バトルプレイ時刻(LenLen、日本時間の年月日時分 例: 202607231230。一度もプレイしていなければ-1)
 //   CMD=82の勝利数は週間の勝利数、CMD=83の勝利数は全期間の勝利数
 function encodeBattleRankRow(row, index, ownerColor) {
   return encodeLen(index)

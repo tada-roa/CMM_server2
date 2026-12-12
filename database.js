@@ -141,6 +141,14 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_battle_matches_played ON battle_matches(played_at DESC);
     CREATE INDEX IF NOT EXISTS idx_battle_rating ON battle_stats(rating DESC);
 
+    -- 週間のバトルプレイ回数の集計用（参加者1人につき1行。引き分け・タイムアウトは記録しない）
+    CREATE TABLE IF NOT EXISTS battle_plays (
+      author    TEXT    NOT NULL,
+      played_at BIGINT  NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_battle_plays_author ON battle_plays(author, played_at);
+    CREATE INDEX IF NOT EXISTS idx_battle_plays_played ON battle_plays(played_at);
+
     -- オンライン対戦のルーム（CMD=81で参加者を保存 → CMD=86の結果でレート更新。10分以内に結果が来なければ全員負け）
     -- オンライン対戦(CMD=81)で、一度選出したコースを記録しておき、出尽くすまで選ばれないようにする
     CREATE TABLE IF NOT EXISTS battle_course_history (
@@ -2536,7 +2544,7 @@ async function getBattleRankingWeek(limit) {
   const { rows } = await pool.query(
     `SELECT w.author, w.wins, COALESCE(s.rating, 0) AS rating,
             COALESCE(s.last_played_at, 0) AS last_played_at,
-            COALESCE(s.matches, 0) AS matches
+            GREATEST((SELECT COUNT(*) FROM battle_plays p WHERE p.author = w.author AND p.played_at >= $1), w.wins) AS matches
      FROM (SELECT winner AS author, COUNT(*) AS wins
            FROM battle_matches WHERE played_at >= $1 AND ${notExcluded("battle_matches.winner")}
            GROUP BY winner) w
@@ -2590,6 +2598,7 @@ async function getBattleCounts() {
 async function cleanupOldBattleMatches(retentionDays = 30) {
   const cutoff = Math.floor(Date.now() / 1000) - retentionDays * 24 * 60 * 60;
   await pool.query("DELETE FROM battle_matches WHERE played_at < $1", [cutoff]);
+  await pool.query("DELETE FROM battle_plays WHERE played_at < $1", [cutoff]);
 }
 
 /**
@@ -2656,6 +2665,7 @@ async function recordBattleResult(winnerAuthor, loserAuthor) {
       "INSERT INTO battle_matches (winner, loser, winner_rating, loser_rating, played_at) VALUES ($1, $2, $3, $4, $5)",
       [winnerAuthor, loserAuthor, newWinner, newLoser, now]
     );
+    await client.query("INSERT INTO battle_plays (author, played_at) VALUES ($1, $2), ($3, $2)", [winnerAuthor, now, loserAuthor]);
     await client.query("COMMIT");
     return { winner: { author: winnerAuthor, rating: newWinner }, loser: { author: loserAuthor, rating: newLoser }, delta };
   } catch (e) {
@@ -2817,6 +2827,7 @@ async function finishBattleRoom(roomId, results) {
           "UPDATE battle_stats SET rating = $2, matches = matches + 1, wins = wins + $3, last_played_at = $4 WHERE author = $1",
           [a, after.get(a), isWinner ? 1 : 0, now]
         );
+        await client.query("INSERT INTO battle_plays (author, played_at) VALUES ($1, $2)", [a, now]); // 週間プレイ回数用
       }
       // 週間勝利数の集計用: 勝者1人につき1行（敗者の列は、敗者のうち職人名が最初の1人を入れる）
       const sortedLosers = [...losers].sort();
