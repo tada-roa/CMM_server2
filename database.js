@@ -785,6 +785,25 @@ async function hasRegisteredToday(username) {
   return rows.length > 0;
 }
 
+// 同じユーザー名で職人登録できる数の上限（直近 MAKER_REGISTER_WINDOW_DAYS 日間。仮登録・本登録の両方を数える）
+const MAKER_REGISTER_LIMIT       = 5;
+const MAKER_REGISTER_WINDOW_DAYS = 30;
+
+/** 直近30日間に、このユーザー名で職人登録（仮登録・本登録）された数 */
+async function countRecentMakerRegistrations(username) {
+  const since = Math.floor(Date.now() / 1000) - MAKER_REGISTER_WINDOW_DAYS * 24 * 60 * 60;
+  const { rows } = await pool.query(
+    "SELECT COUNT(*) AS cnt FROM maker_accounts WHERE username = $1 AND created_at >= $2",
+    [username, since]
+  );
+  return parseInt(rows[0].cnt, 10);
+}
+
+/** 上限に達していて、これ以上このユーザー名で職人登録できないか */
+async function hasReachedMakerRegisterLimit(username) {
+  return (await countRecentMakerRegistrations(username)) >= MAKER_REGISTER_LIMIT;
+}
+
 async function listPendingMakers() {
   const { rows } = await pool.query(
     "SELECT id, author, username, created_at FROM maker_accounts WHERE status='pending' ORDER BY created_at ASC"
@@ -3098,7 +3117,7 @@ module.exports = {
   getMakerRankingWeek, getMakerRankingAllTime, getMakerInfo, getOfficialMakers,
   getLatestAnnouncement,
   isAuthorConfirmed, isAuthorUsedBeforeCutoff, hasUsernameUsedAuthorBeforeCutoff,
-  getMakerStatus, registerMakerConfirmed, registerMakerPending, verifyMakerPassword, hasRegisteredToday,
+  getMakerStatus, registerMakerConfirmed, registerMakerPending, verifyMakerPassword, hasRegisteredToday, hasReachedMakerRegisterLimit,
   listPendingMakers, approvePendingMaker, rejectPendingMaker,
   calcMakerPointAllTime, calcMakerPointWeekly,
 

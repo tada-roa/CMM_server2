@@ -941,6 +941,13 @@ async function handleRequest(s, setter, getOnlineUsers) {
       return;
     }
 
+    // 同じユーザー名で直近30日に5個まで（それ以上は登録できない）
+    if (await db.hasReachedMakerRegisterLimit(username)) {
+      console.warn(`⚠️ 職人登録の上限(30日間で5個)に達しているため拒否: ${username}`);
+      await sendCloud(setter, randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(CMD.REGISTER_SUBMIT) + encodeLen(0));
+      return;
+    }
+
     if (regType === 0) {
       if (await db.hasRegisteredToday(username)) {
         await sendCloud(setter, randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(CMD.REGISTER_SUBMIT) + encodeLen(0));
