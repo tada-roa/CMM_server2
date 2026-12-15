@@ -248,6 +248,13 @@ async function initDB() {
     );
     CREATE INDEX IF NOT EXISTS idx_maker_login_records_username ON maker_login_records(username, last_login_at DESC);
 
+    -- ユーザー名と職人名の紐づけ（不正いいね・重複いいねの検知用）。
+    -- コースの投稿記録と、パスワードログインの記録(maker_login_records)の両方から作る
+    CREATE OR REPLACE VIEW username_author_links AS
+      SELECT username, author FROM courses
+      UNION ALL
+      SELECT username, author FROM maker_login_records;
+
     -- 管理ページで設定する「使用不可CMD」
     CREATE TABLE IF NOT EXISTS disabled_cmds (
       cmd        INT     PRIMARY KEY,
@@ -1507,11 +1514,11 @@ async function listLikersForAuthor(author, limit = 500) {
      SELECT k.username, k.course_count, k.last_liked_at,
             (SELECT COUNT(*) FROM likes x WHERE x.username = k.username) AS total_likes,
             (SELECT COALESCE(array_agg(DISTINCT c2.author ORDER BY c2.author), '{}')
-               FROM courses c2 WHERE c2.username = k.username)            AS posted_authors,
+               FROM username_author_links c2 WHERE c2.username = k.username)            AS posted_authors,
             (SELECT COALESCE(array_agg(DISTINCT cu.author ORDER BY cu.author), '{}')
-               FROM courses cu
-               JOIN courses cv ON cv.author = cu.author AND cv.username <> cu.username
-               JOIN courses co ON co.username = cv.username AND co.author = $1
+               FROM username_author_links cu
+               JOIN username_author_links cv ON cv.author = cu.author AND cv.username <> cu.username
+               JOIN username_author_links co ON co.username = cv.username AND co.author = $1
               WHERE cu.username = k.username AND cu.author <> $1)             AS linked_via
      FROM likers k
      ORDER BY k.course_count DESC, k.last_liked_at DESC`,
@@ -1530,6 +1537,8 @@ async function listLikersForAuthor(author, limit = 500) {
   }));
 }
 
+// ※「投稿履歴」「共通の職人名」は、コースの投稿記録に加えて、パスワードログインの記録(maker_login_records)からも判定する
+//   （view: username_author_links）
 // 「関連ユーザー」判定: いいねしたユーザー名Uが、その職人Aの持ち主（Aの名前でコースを投稿したユーザー名V、U以外）と
 // 「共通の職人名B（A以外）」で投稿していれば、UはAの持ち主と同一人物・グループの可能性が高いとみなす。
 // 共通の職人名が何個以上あれば関連とみなすか（1なら共通の職人名が1つでもあれば関連）
@@ -1556,12 +1565,12 @@ async function purgeSuspiciousLikesForAuthor(author, dryRun = false, onlyUsernam
     await client.query("BEGIN");
     const { rows } = await client.query(
       `SELECT l.id, l.course_id, l.username,
-              EXISTS (SELECT 1 FROM courses o WHERE o.author = $1 AND o.username = l.username) AS posted_as_author,
-              NOT EXISTS (SELECT 1 FROM courses p WHERE p.username = l.username)               AS no_post_history,
+              EXISTS (SELECT 1 FROM username_author_links o WHERE o.author = $1 AND o.username = l.username) AS posted_as_author,
+              NOT EXISTS (SELECT 1 FROM username_author_links p WHERE p.username = l.username)               AS no_post_history,
               (SELECT COUNT(DISTINCT cu.author)
-                 FROM courses cu
-                 JOIN courses cv ON cv.author = cu.author AND cv.username <> cu.username
-                 JOIN courses co ON co.username = cv.username AND co.author = $1
+                 FROM username_author_links cu
+                 JOIN username_author_links cv ON cv.author = cu.author AND cv.username <> cu.username
+                 JOIN username_author_links co ON co.username = cv.username AND co.author = $1
                 WHERE cu.username = l.username AND cu.author <> $1) >= $3::int AS linked_to_owner
        FROM likes l
        JOIN courses c ON c.id = l.course_id
@@ -1682,13 +1691,13 @@ async function autoPurgeSuspiciousLikes() {
     `WITH l2 AS (
        SELECT c.author, l.username,
               EXISTS (
-                SELECT 1 FROM courses o
+                SELECT 1 FROM username_author_links o
                 WHERE o.author = c.author AND o.username = l.username
               ) AS posted_as_author,
               (SELECT COUNT(DISTINCT cu.author)
-                 FROM courses cu
-                 JOIN courses cv ON cv.author = cu.author AND cv.username <> cu.username
-                 JOIN courses co ON co.username = cv.username AND co.author = c.author
+                 FROM username_author_links cu
+                 JOIN username_author_links cv ON cv.author = cu.author AND cv.username <> cu.username
+                 JOIN username_author_links co ON co.username = cv.username AND co.author = c.author
                 WHERE cu.username = l.username AND cu.author <> c.author) >= $3::int AS linked_to_owner
        FROM likes l
        JOIN courses c ON c.id = l.course_id
@@ -1789,8 +1798,8 @@ async function purgeDuplicateLikes(dryRun = false, onlyAuthor = null) {
              AND l2.username <> l1.username
              AND NOT l2.protected
              AND (SELECT COUNT(DISTINCT p1.author)
-                    FROM courses p1
-                    JOIN courses p2 ON p2.author = p1.author
+                    FROM username_author_links p1
+                    JOIN username_author_links p2 ON p2.author = p1.author
                    WHERE p1.username = l1.username AND p2.username = l2.username) >= $1::int
          )`,
       [AUTO_DUP_MIN_SHARED_AUTHORS, onlyAuthor]
