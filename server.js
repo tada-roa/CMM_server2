@@ -45,7 +45,7 @@ const CLOUD_VARS_BATTLE = CLOUD_VARS.slice(4, 8);
 const CLOUD_VARS_ALL    = CLOUD_VARS;
 
 // 1つのクラウド変数に書き込む最大文字数（TurboWarp。以前は1000）
-const CLOUD_MAX_LEN =20000;
+const CLOUD_MAX_LEN = 5000;
 
 const CMD = {
   UPLOAD:          1,
@@ -71,6 +71,7 @@ const CMD = {
   START_COURSE_LOADING:    81,   // オンライン対戦: ルームホストの要求で、ルームのコースデータをルーム全員へ一斉送信する
   BATTLE_RANK_WEEK:        82,   // 週間バトルランキング（週間勝利回数順）
   BATTLE_RANK_ALL:         83,   // 全期間バトルランキング（レート順）
+  PLAYTIME_RANK:          110,   // playtimeRanking: 直近1週間のオンライン時間ランキング
   BATTLE_RESULT:           86,   // オンライン対戦の結果報告（ルーム全員が送る。最初の1件だけ処理）。返信も同じCMD=86（新しいレート）
   USER_AUTH:               87,   // user_authentication: ログイン中の職人名を認証済みにする。返信も同じCMD=87（データなし）
   GET_ONLINECOURSE_INFO:   84,   // 返信専用: CMD=81/85のコースデータ送信が終わった後に、コースの基本情報（タイトル・職人名）を自動送信する
@@ -173,7 +174,7 @@ function describeRequestArgs(cmd, s, pos) {
         parts.push(`courseId=${alpha()}`); break;
       case CMD.RANDOM: case CMD.WEEKLY: case CMD.ALL_TIME: case CMD.NEW_ARRIVAL: case CMD.RECOMMENDED:
       case CMD.MAKER_RANK_WEEK: case CMD.MAKER_RANK_ALL: case CMD.OFFICIAL_MAKER:
-      case CMD.BATTLE_RANK_WEEK: case CMD.BATTLE_RANK_ALL:
+      case CMD.BATTLE_RANK_WEEK: case CMD.BATTLE_RANK_ALL: case CMD.PLAYTIME_RANK:
         parts.push(`limit=${len()}`); break;
       case CMD.SEARCH_AUTHOR:
         parts.push(`author=${alpha()}`); parts.push(`limit=${len()}`); break;
@@ -868,6 +869,25 @@ async function handleRequest(s, setter, getOnlineUsers) {
       ? await db.getBattleRankingWeek(limit)
       : await db.getBattleRankingAll(limit);
     await sendBattleRankingList(setter, userId, cmd, rows);
+    await sendEndMarker(setter, userId);
+    return;
+  }
+
+  // CMD=110: プレイ時間ランキング（直近1週間のオンライン時間順）
+  // リクエスト: 基礎データ + 最大件数(Len)
+  // 返信: 1行ごとに 順位(Len) + 職人名(alphabet) + オンライン時間(分, Len。秒は切り捨て) + 職人名の色(Len) を並べて送り、最後にCMD=1000を送る
+  if (cmd === CMD.PLAYTIME_RANK) {
+    const { value: limit } = decodeLen(s, pos);
+    if (!isValidNum(limit) || limit <= 0) { console.warn("⚠️ 不正なlimit:", limit); return; }
+    const rows = await db.getPlaytimeRanking(limit);
+    const [officialRes, colors] = await Promise.all([
+      db.pool.query("SELECT name FROM official_makers"),
+      getAuthorColors(),
+    ]);
+    const officialSet = new Set(officialRes.rows.map(r => r.name));
+    const items = rows.map((row, i) => encodeLen(i + 1) + encodeAlphabet(row.author) + encodeLen(Math.floor(row.seconds / 60))
+      + encodeLen(authorColorValue(row.author, officialSet.has(row.author), colors)));
+    await sendEncodedItems(setter, userId, cmd, items);
     await sendEndMarker(setter, userId);
     return;
   }
