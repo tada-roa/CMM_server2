@@ -2052,56 +2052,32 @@ async function getOnlineTimeRanking(limit, offset = 0) {
 
 // ─────────────────────────────────────────────
 // プレイ時間ランキング（CMD=110）: 直近1週間のオンライン時間が長いユーザー名の順
-//   ・飛ばすユーザー名: 紐づく職人名に公式職人がいる / 投稿も職人登録もログインもない
-//   ・紐づけ: コースの投稿、職人登録(maker_accounts)、ログイン記録(maker_login_records)のすべて
-//   ・表示する職人名: 紐づく職人名のうち、投稿コース数（その職人名の全コース）が最も多いもの。
-//     すでにランキングに載っている職人名（ランキングに載せない職人名も）は避けて、次に多い職人名を表示する。
+//   ・紐づけと「飛ばす」判定は、紫の判定（analyzePurpleCandidates）と同じ
+//     （有効期限内のログイン記録・投稿・本登録だけで紐づける。公式職人が紐づく / 有効な紐づけがない場合は飛ばす）
+//   ・表示する職人名: 紐づく職人名のうち、紫の判定と同じ並び（投稿コース数が多い順）で最も先頭のもの。
+//     すでにランキングに載っている職人名（ランキングに載せない職人名も）は避けて、次の職人名を表示する。
 //     表示できる職人名がなければ、そのユーザー名を飛ばす
 //   ・順位は、載せた人だけに1位から順に付ける
 // 戻り値: [{ author, seconds }]
 // ─────────────────────────────────────────────
-const PLAYTIME_RANK_PAGE = 200;       // 1回に読むオンライン時間ランキングの件数
+const PLAYTIME_RANK_PAGE = 200;       // 1回に調べるユーザー名の数
 const PLAYTIME_RANK_MAX_SCAN = 2000;  // 飛ばすユーザー名が多くても、ここまでで打ち切る
 
 async function getPlaytimeRanking(limit) {
-  const officialSet = new Set((await pool.query("SELECT name FROM official_makers")).rows.map(r => r.name));
-  const excludedSet = new Set((await getRankingExcludedMakers()));
+  const excludedSet = new Set(await getRankingExcludedMakers());
   const used = new Set();
   const result = [];
 
   for (let offset = 0; offset < PLAYTIME_RANK_MAX_SCAN && result.length < limit; offset += PLAYTIME_RANK_PAGE) {
-    const page = await getOnlineTimeRanking(PLAYTIME_RANK_PAGE, offset);
+    const page = await analyzePurpleCandidates(PLAYTIME_RANK_PAGE, offset);
     if (page.length === 0) break;
-    const names = page.map(r => r.username);
-
-    const { rows: linkRows } = await pool.query(
-      `SELECT username, author FROM username_author_links WHERE username = ANY($1::text[])
-       UNION
-       SELECT username, author FROM maker_accounts WHERE username = ANY($1::text[])`,
-      [names]
-    );
-    const linksOf = new Map();
-    for (const r of linkRows) {
-      if (!linksOf.has(r.username)) linksOf.set(r.username, []);
-      linksOf.get(r.username).push(r.author);
-    }
-    const allAuthors = [...new Set(linkRows.map(r => r.author))];
-    const { rows: cntRows } = await pool.query(
-      "SELECT author, COUNT(*) AS cnt FROM courses WHERE author = ANY($1::text[]) GROUP BY author", [allAuthors]
-    );
-    const courseCount = new Map(cntRows.map(r => [r.author, parseInt(r.cnt, 10)]));
-
-    for (const r of page) {
+    for (const c of page) {
       if (result.length >= limit) break;
-      const authors = linksOf.get(r.username);
-      if (!authors || authors.length === 0) continue;                 // 投稿も職人登録もログインもない
-      if (authors.some(a => officialSet.has(a))) continue;            // 公式職人が紐づく
-      const pick = authors
-        .filter(a => !used.has(a) && !excludedSet.has(a))
-        .sort((x, y) => (courseCount.get(y) || 0) - (courseCount.get(x) || 0) || (x < y ? -1 : x > y ? 1 : 0))[0];
+      if (c.status !== "eligible") continue;                          // 公式職人が紐づく / 有効な紐づけがない
+      const pick = c.authors.find(a => !used.has(a) && !excludedSet.has(a));
       if (!pick) continue;                                            // 載せられる職人名がない
       used.add(pick);
-      result.push({ author: pick, seconds: r.seconds });
+      result.push({ author: pick, seconds: c.seconds });
     }
   }
   return result;
@@ -2172,8 +2148,8 @@ async function cleanupOldLoginRecords() {
  *                  status: "eligible"(対象) | "official"(公式職人が紐づく) | "stale"(投稿が古く紐づけできない) | "no_author"(投稿も職人登録もログインもない) }]
  * このうち最初の "eligible" が紫に選ばれる。
  */
-async function analyzePurpleCandidates(limit) {
-  const ranking = await getOnlineTimeRanking(limit);
+async function analyzePurpleCandidates(limit, offset = 0) {
+  const ranking = await getOnlineTimeRanking(limit, offset);
   const names = ranking.map(r => r.username).filter(Boolean);
   if (names.length === 0) return [];
 
@@ -2265,7 +2241,7 @@ async function analyzePurpleCandidates(limit) {
     if (authors.length === 0) status = v.hasCourse ? "stale" : "no_author";
     else if (officialAuthors.length > 0) status = "official";  // 1つでも公式なら飛ばす
     return {
-      rank: i + 1,
+      rank: offset + i + 1,
       username: r.username,
       seconds: r.seconds,
       authors,
