@@ -1018,6 +1018,12 @@ async function handleRequest(s, setter, getOnlineUsers) {
   }
 
   if (cmd === CMD.REGISTER_LOGIN) {
+    // BANされているユーザー名は、パスワードの確認もログインの記録もせずに拒否する
+    if (await db.isUserBanned(username)) {
+      console.warn(`⚠️ CMD=54 拒否: ${username} はBANされています → CMD=400を返信`);
+      await sendCloud(setter, randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(CMD.BANNED));
+      return;
+    }
     const { value: targetAuthor, next: q1 } = decodeAlphabet(s, pos);
     const { value: encryptedPassword } = decodeAlphabet(s, q1);
     if (!isValidStr(targetAuthor) || !isValidStr(encryptedPassword)) { console.warn("⚠️ 不正なログイン要求"); return; }
