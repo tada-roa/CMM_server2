@@ -45,7 +45,7 @@ const CLOUD_VARS_BATTLE = CLOUD_VARS.slice(4, 8);
 const CLOUD_VARS_ALL    = CLOUD_VARS;
 
 // 1つのクラウド変数に書き込む最大文字数（TurboWarp。以前は1000）
-const CLOUD_MAX_LEN = 5000;
+const CLOUD_MAX_LEN = 20000;
 
 const CMD = {
   UPLOAD:          1,
