@@ -865,6 +865,12 @@ async function incrementPlay(courseId, excludeUsername = null) {
   );
 }
 
+// プレイ回数を n 回ぶん増やす（オンライン対戦: 参加人数ぶん）
+async function incrementPlayBy(courseId, n) {
+  if (!Number.isInteger(n) || n < 1) return;
+  await pool.query("UPDATE courses SET play_count = play_count + $2 WHERE id = $1", [courseId, n]);
+}
+
 async function incrementAttempt(courseId, excludeUsername = null) {
   await pool.query(
     "UPDATE courses SET attempt_count=attempt_count+1 WHERE id=$1 AND ($2::text IS NULL OR username <> $2::text)",
@@ -3151,7 +3157,7 @@ module.exports = {
   saveCourse, getCourseById,
   getRandomCourses, getWeeklyRanking, getAllTimeRanking,
   searchByCourseId, searchByAuthor, getNewArrivalCourses,
-  incrementPlay, incrementAttempt, incrementClear, addLike,
+  incrementPlay, incrementPlayBy, incrementAttempt, incrementClear, addLike,
   resetWeeklyLikes, deleteOldLikes, minutesSince2000, countRecentLikesForAuthor,
   upsertNotification, getAndDeleteNotification,
   banUser, isUserBanned, deleteCourse, getStats,

@@ -74,7 +74,7 @@ const CMD = {
   PLAYTIME_RANK:          110,   // playtimeRanking: 直近1週間のオンライン時間ランキング
   BATTLE_RESULT:           86,   // オンライン対戦の結果報告（ルーム全員が送る。最初の1件だけ処理）。返信も同じCMD=86（新しいレート）
   USER_AUTH:               87,   // user_authentication: ログイン中の職人名を認証済みにする。返信も同じCMD=87（データなし）
-  GET_ONLINECOURSE_INFO:   84,   // 返信専用: CMD=81/85のコースデータ送信が終わった後に、コースの基本情報（タイトル・職人名）を自動送信する
+  GET_ONLINECOURSE_INFO:   84,   // 返信専用: CMD=81/85のコースデータ送信が終わった後に、コースの基本情報（タイトル・職人名・コースID）を自動送信する
   GET_COURSEDATA_INDIVIDUAL: 85, // get_coursedata_individual: CMD=81でコース取得に失敗したユーザーが、ルームのコースを個別に再取得する
   LIKE:           20,
   PLAY:           21,
@@ -509,13 +509,13 @@ async function sendCourseData(setter, userId, stageData) {
 }
 
 // オンライン対戦のコース送信（CMD=81/85共通）:
-//   1) CMD=30と同じ形式のコースデータ → 2) 送り終えたらCMD=84(タイトル + 職人名)
+//   1) CMD=30と同じ形式のコースデータ → 2) 送り終えたらCMD=84(タイトル + 職人名 + コースID)
 //   targetId は返信の userId の部分（CMD=81ではルームID、CMD=85では要求したユーザーのuserId）。
 //   コースデータはcloud1〜4のみで送る（cloud5〜8はクライアント同士の対戦通信用）。
 async function sendBattleCourse(setter, targetId, row) {
   await sendCourseData(setter, targetId, row.stage_data);
   await sendCloud(setter, randomCloud(CLOUD_VARS_SERVER),
-    encodeLenLen(targetId) + encodeLen(CMD.GET_ONLINECOURSE_INFO) + encodeText(row.title) + encodeAlphabet(row.author));
+    encodeLenLen(targetId) + encodeLen(CMD.GET_ONLINECOURSE_INFO) + encodeText(row.title) + encodeAlphabet(row.author) + encodeAlphabet(row.id));
 }
 
 function isValidNum(value) { return typeof value === "number" && !isNaN(value) && isFinite(value); }
@@ -674,7 +674,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
   // 返信（どちらも userId の部分を「ルームID」にして送る。ルームIDあてなので、ホスト以外の参加者も同時に受信できる）:
   //   1) CMD=30(GET_COURSE)と同じ形式のコースデータ
   //   2) 1)を全部送り終えた後に、CMD=84(GET_ONLINECOURSE_INFO)としてコースの基本情報を自動送信
-  //      = roomId(LenLen) + cmd(Len) + コースのタイトル(text) + コースを作った職人名(alphabet)
+  //      = roomId(LenLen) + cmd(Len) + コースのタイトル(text) + コースを作った職人名(alphabet) + コースID(alphabet)
   //      （CMD=84はクライアントから受け取らない。返信専用）
   // ※返信はcloud1〜4のみを使う（cloud5〜8はオンライン対戦のクライアント間通信用）。
   // コースは、ルームIDごとに世界のコースからランダムに選出して一定時間覚えておく。
@@ -692,6 +692,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
     // ルームIDの後に、参加人数(Len) + 参加者の職人名(alphabet)×人数 が続く。レート更新(CMD=86)のために保存しておく。
     // 読み取れなくてもコースの送信は続ける（その場合、このルームの結果(CMD=86)は無視される）。
     let unauthenticatedAuthors = null; // 参加者の読み取りに成功した場合だけ、未認証の職人名の配列が入る
+    let playersToCount = [];           // コースのプレイ回数に数える参加者の職人名（ルームを初めて登録できた1回目だけ。再送では空）
     try {
       const { value: count, next: r2 } = decodeLen(s, pos); pos = r2;
       if (!isValidNum(count) || count < 1 || count > db.BATTLE_MAX_PLAYERS) throw new Error(`不正な参加人数: ${count}`);
@@ -704,7 +705,10 @@ async function handleRequest(s, setter, getOnlineUsers) {
       if (new Set(names).size !== names.length) throw new Error("参加者名が重複しています");
       console.log(`   [battle] ルーム ${roomId}: 参加人数=${count} 参加者=[${names.join(", ")}]` + (pos < s.length ? `（未使用の残りデータ ${s.length - pos}文字）` : ""));
       const registered = await db.startBattleRoom(roomId, names);
-      if (registered) console.log(`   [battle] ルーム ${roomId}: 参加者を保存しました（10分のカウント開始）`);
+      if (registered) {
+        console.log(`   [battle] ルーム ${roomId}: 参加者を保存しました（10分のカウント開始）`);
+        playersToCount = names;
+      }
       else console.log(`   [battle] ルーム ${roomId}: 精算前のルームが既にあるため、参加者・開始時刻は上書きしません（再送扱い）`);
       unauthenticatedAuthors = await db.getUnauthenticatedAuthors(names);
     } catch (e) {
@@ -725,6 +729,13 @@ async function handleRequest(s, setter, getOnlineUsers) {
       return;
     }
     await sendBattleCourse(setter, roomId, row);
+    // 選ばれたコースのプレイ回数を、参加人数ぶん増やす（再送の場合は増やさない）。
+    // 通常のプレイと同じく、コースの作者（その職人名の参加者）の分は数えない
+    const playCountToAdd = playersToCount.filter(n => n !== row.author).length;
+    if (playCountToAdd > 0) {
+      await db.incrementPlayBy(row.id, playCountToAdd);
+      console.log(`   [battle] ルーム ${roomId}: コース ${row.id} のプレイ回数を ${playCountToAdd} 増やしました（参加${playersToCount.length}人、作者の分は除く）`);
+    }
     return;
   }
 
