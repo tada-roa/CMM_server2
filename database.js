@@ -68,6 +68,27 @@ async function initDB() {
       expires_at BIGINT  NOT NULL
     );
 
+    -- おすすめコースの申請（別サイトから職人がログインして申請する）
+    --   status: pending=未審査 / reviewing=審査中 / approved=承認 / rejected=却下
+    CREATE TABLE IF NOT EXISTS course_applications (
+      id                SERIAL  PRIMARY KEY,
+      author            TEXT    NOT NULL,
+      course_id         TEXT,
+      title             TEXT    NOT NULL,
+      comment           TEXT    NOT NULL DEFAULT '',
+      stage_data        TEXT    NOT NULL,
+      data_hash         TEXT    NOT NULL,
+      status            TEXT    NOT NULL DEFAULT 'pending',
+      review_comment    TEXT    NOT NULL DEFAULT '',
+      created_at        BIGINT  NOT NULL,
+      reviewed_at       BIGINT,
+      recommended_added BOOLEAN NOT NULL DEFAULT FALSE
+    );
+    -- 同じセーブデータは、状態に関係なく1回しか申請できない
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_course_applications_hash ON course_applications(data_hash);
+    CREATE INDEX IF NOT EXISTS idx_course_applications_author ON course_applications(author, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_course_applications_status ON course_applications(status, created_at DESC);
+
     CREATE TABLE IF NOT EXISTS ranking_excluded_makers (
       name       TEXT    PRIMARY KEY,
       added_at   BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
@@ -402,6 +423,199 @@ async function getRandomCourses(limit) {
 
 // 職人ランキング・バトルランキングに載せない職人名（管理ページで設定。コースランキングには載る）。col はSQL内の職人名の列
 const notExcluded = col => `NOT EXISTS (SELECT 1 FROM ranking_excluded_makers x WHERE x.name = ${col})`;
+
+// ─────────────────────────────────────────────
+// おすすめコースの申請
+// ─────────────────────────────────────────────
+const APPLICATION_STATUSES = ["pending", "reviewing", "approved", "rejected"];
+const APPLICATION_COMMENT_MAX = 500;
+const APPLICATION_TITLE_MAX   = 50;
+const APPLICATION_REVIEW_COMMENT_MAX = 1000;
+const APPLICATION_STAGE_MAX   = parseInt(process.env.APPLY_MAX_STAGE_LENGTH || "1000000", 10);
+const COURSE_ID_PATTERN = /^[a-z0-9]{3}-[a-z0-9]{3}-[a-z0-9]{3}$/;
+
+function jstDayStartSec() {
+  const jstNow = new Date(Date.now() + 9 * 60 * 60 * 1000);
+  return Math.floor((Date.UTC(jstNow.getUTCFullYear(), jstNow.getUTCMonth(), jstNow.getUTCDate()) - 9 * 60 * 60 * 1000) / 1000);
+}
+
+/** 職人名とパスワードを確認する。成功したら { username }（職人登録したユーザー名）を返す。失敗・BAN中は { error } */
+async function checkMakerLogin(author, password) {
+  if (!(await verifyMakerPassword(author, password))) return { error: "bad_credentials" };
+  const { rows } = await pool.query("SELECT username FROM maker_accounts WHERE author=$1 AND status='confirmed'", [author]);
+  if (rows.length && await isUserBanned(rows[0].username)) return { error: "banned" };
+  return { username: rows[0] ? rows[0].username : "" };
+}
+
+/**
+ * 申請する。input はコースID（xxx-xxx-xxx）またはセーブデータ。
+ * 戻り値: { ok: true, id } / { error: コード }
+ *   コード: daily_limit / invalid_input / title_required / course_not_found / not_author /
+ *           already_recommended / duplicate / duplicate_rejected
+ */
+async function submitCourseApplication(author, input, title, comment) {
+  input = String(input || "").replace(/\s+/g, "");
+  title = String(title || "").trim();
+  comment = String(comment || "").trim();
+  if (!input || input.length > APPLICATION_STAGE_MAX) return { error: "invalid_input" };
+  if (comment.length > APPLICATION_COMMENT_MAX) return { error: "invalid_input" };
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["course_application:" + author]);
+
+    const { rows: today } = await client.query(
+      "SELECT 1 FROM course_applications WHERE author=$1 AND created_at >= $2 LIMIT 1", [author, jstDayStartSec()]
+    );
+    if (today.length) { await client.query("ROLLBACK"); return { error: "daily_limit" }; }
+
+    // コースIDなら、サーバーのコースを探す。セーブデータなら、同じデータのコースがサーバーにあるか探す
+    let course = null;
+    const idLike = input.toLowerCase();
+    if (COURSE_ID_PATTERN.test(idLike)) {
+      const { rows } = await client.query("SELECT id, title, author, stage_data FROM courses WHERE id=$1", [idLike]);
+      if (!rows.length) { await client.query("ROLLBACK"); return { error: "course_not_found" }; }
+      course = rows[0];
+    } else {
+      const { rows } = await client.query("SELECT id, title, author, stage_data FROM courses WHERE stage_data=$1 LIMIT 1", [input]);
+      course = rows[0] || null;
+    }
+    if (course && course.author !== author) { await client.query("ROLLBACK"); return { error: "not_author" }; }
+
+    let stageData, courseTitle;
+    if (course) {
+      stageData = course.stage_data; courseTitle = course.title;
+      const { rows: rec } = await client.query("SELECT 1 FROM recommended_courses WHERE course_id=$1", [course.id]);
+      if (rec.length) { await client.query("ROLLBACK"); return { error: "already_recommended" }; }
+    } else {
+      if (!title || title.length > APPLICATION_TITLE_MAX) { await client.query("ROLLBACK"); return { error: "title_required" }; }
+      stageData = input; courseTitle = title;
+    }
+
+    const hash = crypto.createHash("sha256").update(stageData).digest("hex");
+    const { rows: dup } = await client.query("SELECT status FROM course_applications WHERE data_hash=$1", [hash]);
+    if (dup.length) {
+      await client.query("ROLLBACK");
+      return { error: dup[0].status === "rejected" ? "duplicate_rejected" : "duplicate" };
+    }
+
+    const { rows } = await client.query(
+      `INSERT INTO course_applications (author, course_id, title, comment, stage_data, data_hash, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+      [author, course ? course.id : null, courseTitle, comment, stageData, hash, Math.floor(Date.now() / 1000)]
+    );
+    await client.query("COMMIT");
+    return { ok: true, id: rows[0].id };
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/** 職人自身の申請一覧（新しい順）。審査コメントは審査が終わったものだけ返す */
+async function listApplicationsByAuthor(author) {
+  const { rows } = await pool.query(
+    `SELECT id, course_id, title, comment, status, review_comment, created_at, reviewed_at
+     FROM course_applications WHERE author=$1 ORDER BY created_at DESC, id DESC LIMIT 200`, [author]
+  );
+  const finished = s => s === "approved" || s === "rejected";
+  return rows.map(r => ({
+    id: r.id, courseId: r.course_id, title: r.title, comment: r.comment, status: r.status,
+    reviewComment: finished(r.status) ? r.review_comment : "",
+    createdAt: parseInt(r.created_at, 10), reviewedAt: r.reviewed_at === null ? null : parseInt(r.reviewed_at, 10),
+  }));
+}
+
+async function hasAppliedToday(author) {
+  const { rows } = await pool.query("SELECT 1 FROM course_applications WHERE author=$1 AND created_at >= $2 LIMIT 1", [author, jstDayStartSec()]);
+  return rows.length > 0;
+}
+
+/** 管理ページ用の一覧（セーブデータは含めない）。status を指定すると絞り込む */
+async function listCourseApplications(status = null) {
+  const { rows } = await pool.query(
+    `SELECT id, author, course_id, title, comment, status, review_comment, created_at, reviewed_at,
+            recommended_added, LENGTH(stage_data) AS data_length
+     FROM course_applications
+     WHERE ($1::text IS NULL OR status = $1)
+     ORDER BY created_at DESC, id DESC LIMIT 300`, [status]
+  );
+  return rows.map(r => ({
+    id: r.id, author: r.author, courseId: r.course_id, title: r.title, comment: r.comment, status: r.status,
+    reviewComment: r.review_comment, createdAt: parseInt(r.created_at, 10),
+    reviewedAt: r.reviewed_at === null ? null : parseInt(r.reviewed_at, 10),
+    recommendedAdded: r.recommended_added, dataLength: parseInt(r.data_length, 10),
+  }));
+}
+
+async function getApplicationStageData(id) {
+  const { rows } = await pool.query("SELECT stage_data FROM course_applications WHERE id=$1", [id]);
+  return rows.length ? rows[0].stage_data : null;
+}
+
+/**
+ * 審査状況とコメントを更新する。承認になったら、コースをおすすめに追加する
+ * （サーバーにまだないコースは、申請した職人のコースとして投稿してから追加する）。
+ * 承認から別の状態に戻したら、承認で追加したおすすめを外す。
+ * 戻り値: { ok: true, courseId } / { error: "not_found" | "invalid" }
+ */
+async function reviewCourseApplication(id, status, reviewComment) {
+  if (!APPLICATION_STATUSES.includes(status)) return { error: "invalid" };
+  reviewComment = String(reviewComment || "").trim();
+  if (reviewComment.length > APPLICATION_REVIEW_COMMENT_MAX) return { error: "invalid" };
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query("SELECT * FROM course_applications WHERE id=$1 FOR UPDATE", [id]);
+    if (!rows.length) { await client.query("ROLLBACK"); return { error: "not_found" }; }
+    const app = rows[0];
+    let courseId = app.course_id;
+    let added = app.recommended_added;
+
+    if (status === "approved" && !added) {
+      // 申請のコースが今もサーバーにあるか → なければ同じデータのコース → それもなければ投稿する
+      let course = null;
+      if (courseId) course = (await client.query("SELECT id FROM courses WHERE id=$1", [courseId])).rows[0] || null;
+      if (!course) course = (await client.query("SELECT id FROM courses WHERE stage_data=$1 LIMIT 1", [app.stage_data])).rows[0] || null;
+      if (!course) {
+        const acc = (await client.query("SELECT username FROM maker_accounts WHERE author=$1 AND status='confirmed'", [app.author])).rows[0];
+        let newId = generateCourseId();
+        for (let i = 0; i < 5; i++) {
+          if (!(await client.query("SELECT 1 FROM courses WHERE id=$1", [newId])).rows.length) break;
+          newId = generateCourseId();
+        }
+        await client.query(
+          `INSERT INTO courses (id, title, author, username, stage_data, posted_at, red) VALUES ($1,$2,$3,$4,$5,$6,0)`,
+          [newId, app.title, app.author, acc ? acc.username : "", app.stage_data, minutesSince2000()]
+        );
+        course = { id: newId };
+      }
+      courseId = course.id;
+      const ins = await client.query("INSERT INTO recommended_courses (course_id) VALUES ($1) ON CONFLICT DO NOTHING", [courseId]);
+      added = ins.rowCount > 0; // すでにおすすめだったコースは、取り消しのときに外さない
+    } else if (status !== "approved" && added) {
+      await client.query("DELETE FROM recommended_courses WHERE course_id=$1", [courseId]);
+      added = false;
+    }
+
+    const finished = status === "approved" || status === "rejected";
+    await client.query(
+      `UPDATE course_applications SET status=$2, review_comment=$3, course_id=$4, recommended_added=$5, reviewed_at=$6 WHERE id=$1`,
+      [id, status, reviewComment, courseId, added, finished ? Math.floor(Date.now() / 1000) : null]
+    );
+    await client.query("COMMIT");
+    return { ok: true, courseId };
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
 
 async function getRankingExcludedMakers() {
   const { rows } = await pool.query("SELECT name FROM ranking_excluded_makers ORDER BY added_at, name");
@@ -3190,6 +3404,9 @@ module.exports = {
   recordAuthentication, getUnauthenticatedAuthors, cleanupOldBattleAuth, BATTLE_AUTH_VALID_SECONDS,
   getServerSetting, setServerSetting,
   getPlaytimeRanking,
+  checkMakerLogin, submitCourseApplication, listApplicationsByAuthor, hasAppliedToday,
+  listCourseApplications, getApplicationStageData, reviewCourseApplication, APPLICATION_STATUSES,
+  APPLICATION_COMMENT_MAX, APPLICATION_TITLE_MAX,
   getRankingExcludedMakers, addRankingExcludedMaker, removeRankingExcludedMaker,
   getBattleRankingWeek, getBattleRankingAll, cleanupOldBattleMatches, getBattleCounts,
   countNonAirBlocks, judgeUnjudgedCourses, applySelectableThreshold,

@@ -39,6 +39,16 @@
     .empty { color: #64748b; font-size: 0.9rem; margin-top: 1rem; }
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 
+    textarea { width: 100%; padding: 0.6rem 0.8rem; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #e2e8f0; font-size: 0.95rem; font-family: inherit; outline: none; resize: vertical; }
+    textarea:focus { border-color: #6366f1; }
+    .app-item { border: 1px solid #334155; border-radius: 8px; padding: 1rem; margin-top: 1rem; }
+    .app-item .head { font-size: 0.95rem; color: #e2e8f0; word-break: break-all; }
+    .app-item .sub { font-size: 0.8rem; color: #94a3b8; margin-top: 0.25rem; }
+    .app-item .body { white-space: pre-wrap; word-break: break-all; background: #0f172a; border-radius: 6px; padding: 0.6rem 0.8rem; margin-top: 0.75rem; font-size: 0.9rem; }
+    .app-item .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 0.75rem; }
+    .app-item .row select { width: auto; }
+    .app-item button { margin-top: 0; width: auto; padding: 0.5rem 1rem; }
+
     /* ── リアルタイム受信ログ ── */
     .pill { display: inline-block; background: #0f172a; border: 1px solid #334155; border-radius: 999px; padding: 0.25rem 0.75rem; font-size: 0.8rem; color: #cbd5e1; white-space: nowrap; }
     .live-status { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
@@ -198,6 +208,26 @@
           <tbody id="fraud-tbody"></tbody>
         </table>
       </div>
+    </div>
+
+    <!-- おすすめコースの申請 -->
+    <div class="card wide">
+      <h2>📝 おすすめコースの申請</h2>
+      <p style="font-size:0.85rem;color:#94a3b8;margin-bottom:0.75rem;">
+        申請サイトから届いたコースです。「承認」にすると、おすすめコースに自動で追加されます（サーバーにないコースは、申請した職人のコースとして投稿されます）。承認から別の状態に戻すと、追加したおすすめは外れます。
+      </p>
+      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center;">
+        <select id="apps-filter" style="width:auto;">
+          <option value="">すべて</option>
+          <option value="pending">未審査</option>
+          <option value="reviewing">審査中</option>
+          <option value="approved">承認</option>
+          <option value="rejected">却下</option>
+        </select>
+        <button class="btn-neutral" style="margin-top:0;width:auto;padding:0.6rem 1.2rem;" onclick="loadApplications()">読み込む</button>
+      </div>
+      <div id="apps-msg" class="msg"></div>
+      <div id="apps-list"></div>
     </div>
 
     <!-- ランキングに載せない職人 -->
@@ -799,6 +829,106 @@
     }
 
 
+
+    // ── おすすめコースの申請 ──
+    const APP_STATUS_LABELS = { pending: "未審査", reviewing: "審査中", approved: "承認", rejected: "却下" };
+
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch (_) {}
+        ta.remove();
+        return ok;
+      }
+    }
+
+    async function loadApplications() {
+      const status = document.getElementById("apps-filter").value;
+      const data = await apiGet("/api/course-applications" + (status ? "?status=" + status : ""), "apps-msg");
+      if (!data) return;
+      if (!data.ok) { showMsg("apps-msg", data.error || "取得に失敗しました", false); return; }
+      showMsg("apps-msg", data.items.length + "件", true);
+      const list = document.getElementById("apps-list");
+      list.textContent = "";
+      for (const it of data.items) list.appendChild(buildApplicationItem(it));
+    }
+
+    function buildApplicationItem(it) {
+      const box = document.createElement("div");
+      box.className = "app-item";
+
+      const head = document.createElement("div");
+      head.className = "head";
+      head.textContent = "#" + it.id + "　" + it.title + "　／　職人: " + it.author + "　／　コースID: " + (it.courseId || "（未投稿）");
+      const sub = document.createElement("div");
+      sub.className = "sub";
+      sub.textContent = "申請: " + new Date(it.createdAt * 1000).toLocaleString("ja-JP")
+        + (it.reviewedAt ? "　審査: " + new Date(it.reviewedAt * 1000).toLocaleString("ja-JP") : "")
+        + "　セーブデータ: " + it.dataLength + "文字";
+      const body = document.createElement("div");
+      body.className = "body";
+      body.textContent = it.comment || "（コメントなし）";
+      box.append(head, sub, body);
+
+      const row = document.createElement("div");
+      row.className = "row";
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "btn-neutral";
+      copyBtn.textContent = "セーブデータをコピー";
+      copyBtn.onclick = async () => {
+        const d = await apiGet("/api/course-applications/stage-data?id=" + it.id, "app-msg-" + it.id);
+        if (!d) return;
+        if (!d.ok) { showMsg("app-msg-" + it.id, d.error || "取得に失敗しました", false); return; }
+        const ok = await copyText(d.data);
+        showMsg("app-msg-" + it.id, ok ? "セーブデータをコピーしました" : "コピーに失敗しました", ok);
+      };
+      const sel = document.createElement("select");
+      for (const [v, label] of Object.entries(APP_STATUS_LABELS)) {
+        const o = document.createElement("option");
+        o.value = v; o.textContent = label;
+        if (v === it.status) o.selected = true;
+        sel.appendChild(o);
+      }
+      row.append(copyBtn, sel);
+      box.appendChild(row);
+
+      const label = document.createElement("label");
+      label.textContent = "審査者のコメント（承認・却下のときだけ申請者に表示されます）";
+      const ta = document.createElement("textarea");
+      ta.rows = 3;
+      ta.maxLength = 1000;
+      ta.value = it.reviewComment || "";
+      box.append(label, ta);
+
+      const row2 = document.createElement("div");
+      row2.className = "row";
+      const saveBtn = document.createElement("button");
+      saveBtn.className = "btn-ok";
+      saveBtn.textContent = "保存";
+      saveBtn.onclick = async () => {
+        const d = await apiFetch("/api/course-applications/review", { id: it.id, status: sel.value, reviewComment: ta.value, _msgId: "app-msg-" + it.id });
+        if (!d) return;
+        if (d.error) { showMsg("app-msg-" + it.id, d.error, false); return; }
+        showMsg("app-msg-" + it.id, "保存しました（" + APP_STATUS_LABELS[sel.value] + "）", true);
+      };
+      row2.appendChild(saveBtn);
+      box.appendChild(row2);
+
+      const msg = document.createElement("div");
+      msg.id = "app-msg-" + it.id;
+      msg.className = "msg";
+      box.appendChild(msg);
+      return box;
+    }
 
     // ── ランキングに載せない職人 ──
     async function loadExcluded() {

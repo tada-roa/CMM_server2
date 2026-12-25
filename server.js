@@ -10,6 +10,7 @@ const http      = require("http");
 const fs        = require("fs");
 const path      = require("path");
 const util      = require("util");
+const crypto    = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 
 const db = require("./database");
@@ -45,7 +46,7 @@ const CLOUD_VARS_BATTLE = CLOUD_VARS.slice(4, 8);
 const CLOUD_VARS_ALL    = CLOUD_VARS;
 
 // 1つのクラウド変数に書き込む最大文字数（TurboWarp。以前は1000）
-const CLOUD_MAX_LEN = 20000;
+const CLOUD_MAX_LEN = 5000;
 
 const CMD = {
   UPLOAD:          1,
@@ -1325,6 +1326,156 @@ async function onMessage(name, value, setter, getOnlineUsers, meta = {}) {
   }
 }
 
+// ─────────────────────────────────────────────
+// おすすめコース申請サイト用API（/apply-api/...）
+//   別のサイト（別オリジン）から呼ばれる。管理ページの認証(/api/)とは別で、職人名+パスワードでログインして
+//   トークン(Bearer)を受け取り、以降のリクエストに付ける。
+//   許可するサイトは環境変数 APPLY_ALLOWED_ORIGIN（カンマ区切り。例: https://apply.example.com）で指定する。
+// ─────────────────────────────────────────────
+const APPLY_ALLOWED_ORIGINS = (process.env.APPLY_ALLOWED_ORIGIN || "").split(",").map(s => s.trim()).filter(Boolean);
+const APPLY_TOKEN_TTL_MS    = 12 * 60 * 60 * 1000;      // ログインの有効時間（12時間）
+const APPLY_LOGIN_MAX_FAILS = 5;                         // この回数失敗したら一時的に受け付けない
+const APPLY_LOGIN_WINDOW_MS = 15 * 60 * 1000;            // 失敗を数える期間
+const APPLY_LOGIN_LOCK_MS   = 15 * 60 * 1000;            // 受け付けない時間
+const APPLY_BODY_MAX        = parseInt(process.env.APPLY_MAX_STAGE_LENGTH || "1000000", 10) + 20000;
+const applySessions = new Map();  // token -> { author, exp }（メモリのみ。サーバー再起動でログアウトになる）
+const applyFailures = new Map();  // "a:職人名" / "i:IP" -> { count, first, lockedUntil }
+
+const APPLY_ERRORS = {
+  bad_credentials:     [401, "職人名またはパスワードが違います"],
+  banned:              [403, "この職人は利用できません"],
+  locked:              [429, "ログインに失敗した回数が多いため、しばらく待ってからやり直してください"],
+  unauthorized:        [401, "ログインの有効期限が切れました。もう一度ログインしてください"],
+  daily_limit:         [409, "今日はすでに申請しています。申請できるのは1日1コースです"],
+  invalid_input:       [400, "入力内容が正しくありません"],
+  title_required:      [400, "セーブデータで申請する場合は、コース名（%MAX%文字以内）を入力してください"],
+  course_not_found:    [404, "そのコースIDのコースが見つかりません"],
+  not_author:          [403, "自分が作ったコースだけ申請できます"],
+  already_recommended: [409, "このコースはすでにおすすめコースに登録されています"],
+  duplicate:           [409, "このコースはすでに申請されています"],
+  duplicate_rejected:  [409, "このコースは却下されたため、同じデータでは再度申請できません"],
+};
+
+function applyCors(req, res) {
+  const origin = req.headers["origin"];
+  if (origin && APPLY_ALLOWED_ORIGINS.includes(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Max-Age", "600");
+  }
+}
+
+function applyJson(res, status, obj) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(obj));
+}
+
+function applyError(res, code) {
+  const [status, message] = APPLY_ERRORS[code] || [400, "エラーが発生しました"];
+  applyJson(res, status, { ok: false, code, error: message.replace("%MAX%", db.APPLICATION_TITLE_MAX) });
+}
+
+function readApplyBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on("data", c => {
+      size += c.length;
+      if (size > APPLY_BODY_MAX) { reject(new Error("too_large")); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function applyClientIp(req) {
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return xff || (req.socket && req.socket.remoteAddress) || "";
+}
+
+function applyLoginKeys(req, author) { return ["a:" + author, "i:" + applyClientIp(req)]; }
+function applyIsLocked(keys) {
+  const now = Date.now();
+  return keys.some(k => { const f = applyFailures.get(k); return f && f.lockedUntil > now; });
+}
+function applyRecordFailure(keys) {
+  const now = Date.now();
+  for (const k of keys) {
+    let f = applyFailures.get(k);
+    if (!f || now - f.first > APPLY_LOGIN_WINDOW_MS) f = { count: 0, first: now, lockedUntil: 0 };
+    f.count++;
+    if (f.count >= APPLY_LOGIN_MAX_FAILS) f.lockedUntil = now + APPLY_LOGIN_LOCK_MS;
+    applyFailures.set(k, f);
+  }
+  if (applyFailures.size > 5000) for (const [k, f] of applyFailures) if (now - f.first > APPLY_LOGIN_WINDOW_MS && f.lockedUntil < now) applyFailures.delete(k);
+}
+
+function applySessionOf(req) {
+  const m = /^Bearer (.+)$/.exec(req.headers["authorization"] || "");
+  if (!m) return null;
+  const s = applySessions.get(m[1]);
+  if (!s) return null;
+  if (s.exp < Date.now()) { applySessions.delete(m[1]); return null; }
+  return { token: m[1], author: s.author };
+}
+
+async function handleApplyAPI(req, res, url) {
+  applyCors(req, res);
+  if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+  const pathname = url.pathname;
+
+  try {
+    // POST /apply-api/login {author, password} → {ok, token, author, expiresAt}
+    if (req.method === "POST" && pathname === "/apply-api/login") {
+      let body; try { body = JSON.parse(await readApplyBody(req)); } catch (_) { return applyError(res, "invalid_input"); }
+      const author = String(body.author || "").trim(), password = String(body.password || "");
+      if (!author || author.length > 50 || !password || password.length > 100) return applyError(res, "bad_credentials");
+      const keys = applyLoginKeys(req, author);
+      if (applyIsLocked(keys)) return applyError(res, "locked");
+      const r = await db.checkMakerLogin(author, password);
+      if (r.error === "bad_credentials") { applyRecordFailure(keys); return applyError(res, "bad_credentials"); }
+      if (r.error) return applyError(res, r.error);
+      for (const k of keys) applyFailures.delete(k);
+      const now = Date.now();
+      for (const [t, s] of applySessions) if (s.exp < now) applySessions.delete(t);
+      const token = crypto.randomBytes(24).toString("hex");
+      applySessions.set(token, { author, exp: now + APPLY_TOKEN_TTL_MS });
+      return applyJson(res, 200, { ok: true, token, author, expiresAt: now + APPLY_TOKEN_TTL_MS });
+    }
+
+    const session = applySessionOf(req);
+    if (!session) return applyError(res, "unauthorized");
+
+    // POST /apply-api/logout
+    if (req.method === "POST" && pathname === "/apply-api/logout") {
+      applySessions.delete(session.token);
+      return applyJson(res, 200, { ok: true });
+    }
+
+    // GET /apply-api/applications → {ok, appliedToday, applications:[...]}
+    if (req.method === "GET" && pathname === "/apply-api/applications") {
+      const [applications, appliedToday] = await Promise.all([db.listApplicationsByAuthor(session.author), db.hasAppliedToday(session.author)]);
+      return applyJson(res, 200, { ok: true, author: session.author, appliedToday, applications });
+    }
+
+    // POST /apply-api/apply {input, title, comment}  input = コースID または セーブデータ
+    if (req.method === "POST" && pathname === "/apply-api/apply") {
+      let body; try { body = JSON.parse(await readApplyBody(req)); } catch (_) { return applyError(res, "invalid_input"); }
+      const r = await db.submitCourseApplication(session.author, body.input, body.title, body.comment);
+      if (r.error) return applyError(res, r.error);
+      console.log(`📝 おすすめコース申請: #${r.id} 職人=${session.author}`);
+      return applyJson(res, 200, { ok: true, id: r.id });
+    }
+
+    applyJson(res, 404, { ok: false, error: "not found" });
+  } catch (e) {
+    console.error("申請APIエラー:", e.message);
+    applyJson(res, e.message === "too_large" ? 413 : 500, { ok: false, error: e.message === "too_large" ? "データが大きすぎます" : "サーバーでエラーが発生しました" });
+  }
+}
+
 function checkAuth(req) {
   const auth = req.headers["authorization"] || "";
   const b64  = auth.replace(/^Basic /, "");
@@ -1467,6 +1618,47 @@ async function handleManageAPI(req, res) {
         const ok = await db.rejectPendingMaker(id);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok }));
+      } catch (e) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    });
+    return;
+  }
+
+  // おすすめコースの申請の 一覧(GET) / セーブデータの取得(GET stage-data) / 審査(POST review)
+  if (req.method === "GET" && pathname === "/api/course-applications") {
+    try {
+      const status = url.searchParams.get("status");
+      const items = await db.listCourseApplications(db.APPLICATION_STATUSES.includes(status) ? status : null);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, items }));
+    } catch (e) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+  if (req.method === "GET" && pathname === "/api/course-applications/stage-data") {
+    try {
+      const data = await db.getApplicationStageData(parseInt(url.searchParams.get("id"), 10) || 0);
+      res.writeHead(data === null ? 404 : 200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data === null ? { error: "申請が見つかりません" } : { ok: true, data }));
+    } catch (e) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+  if (req.method === "POST" && pathname === "/api/course-applications/review") {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", async () => {
+      try {
+        const b = JSON.parse(body);
+        const r = await db.reviewCourseApplication(parseInt(b.id, 10) || 0, String(b.status || ""), b.reviewComment);
+        res.writeHead(r.error ? (r.error === "not_found" ? 404 : 400) : 200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(r.error ? { error: r.error === "not_found" ? "申請が見つかりません" : "入力内容が正しくありません" } : { ok: true, courseId: r.courseId }));
       } catch (e) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: e.message }));
@@ -2362,6 +2554,11 @@ class CloudManager {
         const html = fs.readFileSync(path.join(__dirname, "manage.html"), "utf8");
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(html);
+        return;
+      }
+
+      if (url.pathname.startsWith("/apply-api/")) {
+        await handleApplyAPI(req, res, url);
         return;
       }
 
