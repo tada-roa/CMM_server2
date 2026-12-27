@@ -116,6 +116,12 @@ async function initDB() {
       status        TEXT    NOT NULL DEFAULT 'pending',
       created_at    BIGINT  NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT
     );
+    ALTER TABLE maker_accounts ADD COLUMN IF NOT EXISTS password_locked_at BIGINT;
+
+    -- 不正分いいね自動削除の措置（3回以上でリセット・5回以上でロック）に切り替えた時刻。切り替え前に3回以上検知済みの職人は、リセットの対象外にする
+    CREATE TABLE IF NOT EXISTS auto_purge_policy (id INT PRIMARY KEY, started_at BIGINT NOT NULL);
+    INSERT INTO auto_purge_policy (id, started_at) VALUES (1, EXTRACT(EPOCH FROM NOW())::BIGINT) ON CONFLICT DO NOTHING;
+
     CREATE UNIQUE INDEX IF NOT EXISTS idx_maker_accounts_confirmed_author
       ON maker_accounts(author) WHERE status = 'confirmed';
     CREATE INDEX IF NOT EXISTS idx_maker_accounts_author ON maker_accounts(author);
@@ -987,7 +993,7 @@ async function registerMakerPending(author, username, password) {
 
 async function verifyMakerPassword(author, password) {
   const { rows } = await pool.query(
-    "SELECT password_hash FROM maker_accounts WHERE author=$1 AND status='confirmed'", [author]
+    "SELECT password_hash FROM maker_accounts WHERE author=$1 AND status='confirmed' AND password_locked_at IS NULL", [author]
   );
   if (!rows.length) return false;
   return bcrypt.compare(password, rows[0].password_hash);
@@ -1849,41 +1855,45 @@ async function purgeSuspiciousLikesForAuthor(author, dryRun = false, onlyUsernam
 // 管理ページの「この職人の不正分いいねを削除」と同じ処理（①②とも削除）を自動実行する。
 // ※不正の判定には、投稿履歴のないユーザー名の数・いいね数は一切使わない。
 //   ① 不正判定ユーザー名が、いいねしたユーザーの中に3つ以上いる
-//   ② 不正判定ユーザー名からの、いいね総数(likesテーブル内)が6を超えている
+//   ② 不正判定ユーザー名からの、いいね総数(likesテーブル内)が4を超えている（5件以上）
 // 削除が行われたら like_fraud_incidents（管理ページの検知履歴）に記録する。
-// さらに、繰り返し検知された職人には以下の措置を取る。
-//   ・全コースのいいね数・プレイ数を0にリセット（likesテーブルの該当いいねも削除）
-//   ・職人登録(maker_accounts)を 'pending' に戻し、チャットのセッションも無効化
-// 「繰り返し」= 過去AUTO_PURGE_REPEAT_WINDOW_DAYS日の間に、検知された日(JST)が
-//   AUTO_PURGE_ESCALATE_DAYS日以上（今回の日を含む）。同じ日に何回検知されても1日と数える。
+// さらに、その職人が全期間で何回検知されたか（今回を含む。action が auto_purge / auto_purge_reset / auto_purge_lock の履歴の件数）に応じて措置を取る。
+//   ・3回以上: 全コースのいいね数・プレイ数を0にリセット（likesテーブルの該当いいねも削除）→ action = auto_purge_reset
+//       ただし、この仕様に切り替えた時点（auto_purge_policy.started_at）より前に、すでに3回以上検知されていた職人は、このリセットを行わない
+//   ・5回以上: 職人のパスワードをリセット（誰も知らない値に置き換え）してログインできなくする → action = auto_purge_lock
 // ─────────────────────────────────────────────
 const AUTO_PURGE_POSTED_USERNAME_THRESHOLD = 3;  // ①の閾値（以上）
-const AUTO_PURGE_TOTAL_LIKES_THRESHOLD     = 6;  // ②の閾値（超えたら）
-const AUTO_PURGE_REPEAT_WINDOW_DAYS        = 30; // 繰り返し判定の対象期間（日）
-const AUTO_PURGE_ESCALATE_DAYS             = 3;  // この日数以上検知されたら強い措置を取る
+const AUTO_PURGE_TOTAL_LIKES_THRESHOLD     = 4;  // ②の閾値（超えたら）
+const AUTO_PURGE_RESET_COUNT               = 3;  // 全期間でこの回数以上検知されたら、いいね・プレイ数をリセット
+const AUTO_PURGE_LOCK_COUNT                = 5;  // 全期間でこの回数以上検知されたら、パスワードをリセットしてログイン不可にする
 const AUTO_PURGE_ACTION        = "auto_purge";        // 履歴のaction: 不正分の削除のみ
-const AUTO_PURGE_RESET_ACTION  = "auto_purge_reset";  // 履歴のaction: 削除＋リセット＋pending化
+const AUTO_PURGE_RESET_ACTION  = "auto_purge_reset";  // 履歴のaction: 削除＋いいね/プレイ数リセット
+const AUTO_PURGE_LOCK_ACTION   = "auto_purge_lock";   // 履歴のaction: 削除＋パスワードリセット（ログイン不可）
+const AUTO_PURGE_ACTIONS       = [AUTO_PURGE_ACTION, AUTO_PURGE_RESET_ACTION, AUTO_PURGE_LOCK_ACTION];
 const AUTO_PURGE_COURSE_LABEL  = "(職人単位)";         // 履歴のcourse_id（職人単位の処理のため）
 
-/** 過去AUTO_PURGE_REPEAT_WINDOW_DAYS日以内に、自動削除が検知された「日数」(JST、重複日は1日)を数える */
-async function countAutoPurgeIncidentDays(author) {
-  const since = Math.floor(Date.now() / 1000) - AUTO_PURGE_REPEAT_WINDOW_DAYS * 24 * 60 * 60;
+/** 全期間で、その職人に自動削除（不正分いいね自動削除）が検知された回数 */
+async function countAutoPurgeIncidents(author) {
   const { rows } = await pool.query(
-    `SELECT COUNT(DISTINCT (to_timestamp(detected_at) AT TIME ZONE 'Asia/Tokyo')::date) AS days
-     FROM like_fraud_incidents
-     WHERE author = $1 AND action IN ($2, $3) AND detected_at >= $4`,
-    [author, AUTO_PURGE_ACTION, AUTO_PURGE_RESET_ACTION, since]
+    "SELECT COUNT(*) AS cnt FROM like_fraud_incidents WHERE author = $1 AND action = ANY($2::text[])",
+    [author, AUTO_PURGE_ACTIONS]
   );
-  return parseInt(rows[0].days, 10);
+  return parseInt(rows[0].cnt, 10);
 }
 
-/**
- * 繰り返し検知された職人への措置（1トランザクション）:
- *   ① その職人の全コースの like_count / play_count を0にし、likesテーブルの該当いいねも削除する
- *   ② maker_accounts の本登録(confirmed)を 'pending' に戻す（職人名が使えなくなる）
- *   ③ その職人のチャットセッションを削除する
- */
-async function resetAuthorAndRevoke(author) {
+/** この仕様に切り替える前に、すでにAUTO_PURGE_RESET_COUNT回以上検知されていた職人か（いいね・プレイ数のリセットを行わない） */
+async function isAutoPurgeResetExempt(author) {
+  const { rows } = await pool.query(
+    `SELECT COUNT(*) AS cnt FROM like_fraud_incidents
+     WHERE author = $1 AND action = ANY($2::text[])
+       AND detected_at < (SELECT started_at FROM auto_purge_policy WHERE id = 1)`,
+    [author, AUTO_PURGE_ACTIONS]
+  );
+  return parseInt(rows[0].cnt, 10) >= AUTO_PURGE_RESET_COUNT;
+}
+
+/** その職人の全コースの like_count / play_count を0にし、likesテーブルの該当いいねも削除する */
+async function resetAuthorLikesAndPlays(author) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -1893,17 +1903,34 @@ async function resetAuthorAndRevoke(author) {
     const { rowCount: coursesReset } = await client.query(
       "UPDATE courses SET like_count = 0, play_count = 0 WHERE author = $1", [author]
     );
-    const { rowCount: accountsRevoked } = await client.query(
-      "UPDATE maker_accounts SET status = 'pending' WHERE author = $1 AND status = 'confirmed'", [author]
-    );
     await client.query("COMMIT");
-    return { likesDeleted, coursesReset, accountsRevoked };
+    return { likesDeleted, coursesReset };
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});
     throw e;
   } finally {
     client.release();
   }
+}
+
+/**
+ * 職人のパスワードを、誰も知らない値に置き換えてログインできなくする（本登録の職人名は残るので、他の人が使うこともできない）。
+ * 対戦用の認証(battle_auth)も取り消す。すでにロック済み・本登録がない場合は false。
+ */
+async function lockMakerPassword(author) {
+  const hash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
+  const { rowCount } = await pool.query(
+    `UPDATE maker_accounts SET password_hash = $2, password_locked_at = $3
+     WHERE author = $1 AND status = 'confirmed' AND password_locked_at IS NULL`,
+    [author, hash, Math.floor(Date.now() / 1000)]
+  );
+  if (rowCount > 0) await pool.query("DELETE FROM battle_auth WHERE author = $1", [author]);
+  return rowCount > 0;
+}
+
+async function isMakerLocked(author) {
+  const { rows } = await pool.query("SELECT 1 FROM maker_accounts WHERE author = $1 AND password_locked_at IS NOT NULL LIMIT 1", [author]);
+  return rows.length > 0;
 }
 
 async function autoPurgeSuspiciousLikes() {
@@ -1938,7 +1965,7 @@ async function autoPurgeSuspiciousLikes() {
   const results = [];
   for (const r of rows) {
     try {
-      const priorDays = await countAutoPurgeIncidentDays(r.author);
+      const priorCount = await countAutoPurgeIncidents(r.author);
       // 不正と判定した後の削除は、手動ボタンと同じ（①投稿履歴ありユーザー名 と ②投稿履歴なしユーザー名 の両方）
       const stats = await purgeSuspiciousLikesForAuthor(r.author, false, null, true, { source: AUTO_PURGE_ACTION, skipProtected: true });
       if (stats.removed_count <= 0) continue;
@@ -1949,20 +1976,28 @@ async function autoPurgeSuspiciousLikes() {
            (course_id, author, removed_count, action, disposable_ratio, prior_incident_count)
          VALUES ($1, $2, $3, $4, NULL, $5)
          RETURNING id`,
-        [AUTO_PURGE_COURSE_LABEL, r.author, stats.removed_count, AUTO_PURGE_ACTION, priorDays]
+        [AUTO_PURGE_COURSE_LABEL, r.author, stats.removed_count, AUTO_PURGE_ACTION, priorCount]
       );
       const incidentId = ins[0].id;
       await linkBackupsToIncident(incidentId, stats.backup_ids); // 復元できるよう、削除したいいねを履歴に紐付ける
 
-      // 繰り返し検知された職人には、全コースのいいね・プレイ数リセットと職人名のpending化を行う
+      // 全期間の検知回数（今回を含む）に応じた措置
+      //   3回以上: いいね・プレイ数のリセット（切り替え前に3回以上検知済みの職人は行わない） / 5回以上: パスワードをリセットしてログイン不可
       let escalation = null;
-      const days = await countAutoPurgeIncidentDays(r.author); // 今回の記録を含む
-      if (days >= AUTO_PURGE_ESCALATE_DAYS) {
-        escalation = await resetAuthorAndRevoke(r.author);
-        await pool.query(
-          "UPDATE like_fraud_incidents SET action = $1 WHERE id = $2",
-          [AUTO_PURGE_RESET_ACTION, incidentId]
-        );
+      const total = priorCount + 1;
+      if (total >= AUTO_PURGE_RESET_COUNT) {
+        const exempt = await isAutoPurgeResetExempt(r.author);
+        const reset = exempt ? null : await resetAuthorLikesAndPlays(r.author);
+        const locked = total >= AUTO_PURGE_LOCK_COUNT ? await lockMakerPassword(r.author) : false;
+        if (reset || locked) {
+          escalation = { reset, locked, exempt };
+          await pool.query(
+            "UPDATE like_fraud_incidents SET action = $1 WHERE id = $2",
+            [locked ? AUTO_PURGE_LOCK_ACTION : AUTO_PURGE_RESET_ACTION, incidentId]
+          );
+        } else if (exempt) {
+          escalation = { reset: null, locked: false, exempt: true };
+        }
       }
 
       results.push({
@@ -1975,8 +2010,8 @@ async function autoPurgeSuspiciousLikes() {
         linkedUsernameCount: parseInt(r.linked_username_count, 10),
         suspiciousUsernameCount: parseInt(r.suspicious_username_count, 10),
         suspiciousLikeCount: parseInt(r.suspicious_like_count, 10),
-        incidentDays: days,
-        escalated: !!escalation,
+        incidentCount: priorCount + 1,
+        escalated: !!escalation && (!!escalation.reset || escalation.locked),
         escalation,
       });
     } catch (e) {
@@ -2275,11 +2310,11 @@ async function getOnlineTimeRanking(limit, offset = 0) {
 //   ・週間プレイ時間: 職人に紐づくユーザー名の、直近1週間のオンライン時間のうち最も長いもの（秒）
 //     紐づけは紫の判定と同じ: ログイン記録(90日以内・本登録済み)があるユーザー名はログインした職人だけ。
 //     ログイン記録がないユーザー名は、有効期限内の投稿と本登録で紐づける
-//   ・不正いいね自動検知回数: 検知履歴(like_fraud_incidents)のうち、対応が「不正分のみ削除」「不正分いいね自動削除（職人単位）」の全期間の件数
+//   ・不正いいね自動検知回数: 検知履歴(like_fraud_incidents)のうち、「不正分のみ削除」と不正分いいね自動削除（職人単位）の系統の全期間の件数
 // 戻り値: 職人が存在しなければ null（コースの投稿も本登録もない）
 // ─────────────────────────────────────────────
-// 管理ページの「対応」が「不正分のみ削除」(trim) または「不正分いいね自動削除（職人単位）」(auto_purge) の履歴だけを数える
-const AUTO_FRAUD_ACTIONS = ["trim", "auto_purge"];
+// 管理ページの「対応」が「不正分のみ削除」(trim) と、不正分いいね自動削除（職人単位）の系統(auto_purge / auto_purge_reset / auto_purge_lock) の履歴だけを数える
+const AUTO_FRAUD_ACTIONS = ["trim", "auto_purge", "auto_purge_reset", "auto_purge_lock"];
 
 async function getMakerDetail(author) {
   const nowSec = Math.floor(Date.now() / 1000);
@@ -2583,7 +2618,7 @@ async function computeAuthorColors() {
 // 管理ページの「不正いいね自動検知履歴」から復元できる（バックアップ保持期間は他の自動削除と同じ）。
 // likesは約7日分しか保持されないため、like_count のうち likes に行がなかった分は deleted_like_counts に
 // コースごとの数で保存し、「すべて復元」のときに like_count へ足し戻す。
-// ※常習犯エスカレーション(countAutoPurgeIncidentDays / countRecentFraudIncidents)の対象外のactionなので、
+// ※常習犯エスカレーション(countAutoPurgeIncidents / countRecentFraudIncidents)の対象外のactionなので、
 //   手動リセットが繰り返し検知の回数に数えられることはない。
 // ─────────────────────────────────────────────
 const MANUAL_RESET_ACTION = "manual_reset";
@@ -3479,7 +3514,7 @@ module.exports = {
   recordAuthentication, getUnauthenticatedAuthors, cleanupOldBattleAuth, BATTLE_AUTH_VALID_SECONDS,
   getServerSetting, setServerSetting,
   getPlaytimeRanking, getMakerDetail,
-  checkMakerLogin, submitCourseApplication, listApplicationsByAuthor, hasAppliedToday,
+  checkMakerLogin, isMakerLocked, submitCourseApplication, listApplicationsByAuthor, hasAppliedToday,
   listCourseApplications, getApplicationStageData, reviewCourseApplication, APPLICATION_STATUSES,
   APPLICATION_COMMENT_MAX, APPLICATION_TITLE_MAX,
   getRankingExcludedMakers, addRankingExcludedMaker, removeRankingExcludedMaker,

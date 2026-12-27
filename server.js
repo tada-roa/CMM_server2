@@ -1486,6 +1486,7 @@ async function handleApplyAPI(req, res, url) {
 
     const session = applySessionOf(req);
     if (!session) return applyError(res, "unauthorized");
+    if (await db.isMakerLocked(session.author)) { applySessions.delete(session.token); return applyError(res, "banned"); } // パスワードをリセットされた職人は使えない
 
     // POST /apply-api/logout
     if (req.method === "POST" && pathname === "/apply-api/logout") {
@@ -2436,9 +2437,12 @@ class CloudManager {
       try {
         const purged = await db.autoPurgeSuspiciousLikes();
         for (const r of purged) {
-          console.log(`🧹 不正分いいね自動削除: author=${r.author} removed=${r.removedCount} (投稿履歴あり=${r.postedAsAuthorCount}, 関連ユーザー=${r.linkedCount}, 履歴なし=${r.noHistoryCount}, 不正判定ユーザー名数=${r.suspiciousUsernameCount}(投稿履歴あり${r.postedUsernameCount}+関連${r.linkedUsernameCount}), 不正判定ユーザーのいいね=${r.suspiciousLikeCount}, 検知日数=${r.incidentDays})`);
+          console.log(`🧹 不正分いいね自動削除: author=${r.author} removed=${r.removedCount} (投稿履歴あり=${r.postedAsAuthorCount}, 関連ユーザー=${r.linkedCount}, 履歴なし=${r.noHistoryCount}, 不正判定ユーザー名数=${r.suspiciousUsernameCount}(投稿履歴あり${r.postedUsernameCount}+関連${r.linkedUsernameCount}), 不正判定ユーザーのいいね=${r.suspiciousLikeCount}, 検知回数=${r.incidentCount})`);
           if (r.escalated) {
-            console.log(`⛔ 繰り返し検知のため措置: author=${r.author} 全コースのいいね/プレイ数リセット(${r.escalation.coursesReset}コース, いいね${r.escalation.likesDeleted}件削除), 職人登録をpendingに(${r.escalation.accountsRevoked}件)`);
+            const parts = [];
+            if (r.escalation.reset) parts.push(`全コースのいいね/プレイ数リセット(${r.escalation.reset.coursesReset}コース, いいね${r.escalation.reset.likesDeleted}件削除)`);
+            if (r.escalation.locked) parts.push("パスワードをリセットしてログイン不可に");
+            console.log(`⛔ 繰り返し検知(${r.incidentCount}回目)のため措置: author=${r.author} ${parts.join(" / ")}`);
           }
         }
       } catch (e) {
