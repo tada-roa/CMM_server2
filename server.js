@@ -45,8 +45,8 @@ const CLOUD_VARS_SERVER = CLOUD_VARS.slice(0, 4);
 const CLOUD_VARS_BATTLE = CLOUD_VARS.slice(4, 8);
 const CLOUD_VARS_ALL    = CLOUD_VARS;
 
-// 1つのクラウド変数に書き込む最大文字数（TurboWarp。以前は1000）
-const CLOUD_MAX_LEN = 5000;
+// 1つのクラウド変数に書き込む最大文字数（TurboWarpの上限は100000。以前は1000→5000）
+const CLOUD_MAX_LEN = 20000;
 
 const CMD = {
   UPLOAD:          1,
@@ -72,6 +72,7 @@ const CMD = {
   START_COURSE_LOADING:    81,   // オンライン対戦: ルームホストの要求で、ルームのコースデータをルーム全員へ一斉送信する
   BATTLE_RANK_WEEK:        82,   // 週間バトルランキング（週間勝利回数順）
   BATTLE_RANK_ALL:         83,   // 全期間バトルランキング（レート順）
+  GET_DETAILED_INFO:      111,   // get_detailed-information: 職人の詳細情報（コース・バトル・アカウントの実績）
   PLAYTIME_RANK:          110,   // playtimeRanking: 直近1週間のオンライン時間ランキング
   BATTLE_RESULT:           86,   // オンライン対戦の結果報告（ルーム全員が送る。最初の1件だけ処理）。返信も同じCMD=86（新しいレート）
   USER_AUTH:               87,   // user_authentication: ログイン中の職人名を認証済みにする。返信も同じCMD=87（データなし）
@@ -180,7 +181,7 @@ function describeRequestArgs(cmd, s, pos) {
       case CMD.SEARCH_AUTHOR:
         parts.push(`author=${alpha()}`); parts.push(`limit=${len()}`); break;
       case CMD.MAKER_INFO: case CMD.GET_ONLINE_MAKER_INFO: case CMD.REGISTER_CHECK_AUTHOR:
-      case CMD.REGISTER_STATUS: case CMD.USER_AUTH:
+      case CMD.REGISTER_STATUS: case CMD.USER_AUTH: case CMD.GET_DETAILED_INFO:
         parts.push(`author=${alpha()}`); break;
       case CMD.REGISTER_CHECK_USERNAME:
         parts.push(`author=${alpha()}`); parts.push(`username=${alpha()}`); break;
@@ -885,6 +886,37 @@ async function handleRequest(s, setter, getOnlineUsers) {
     return;
   }
 
+  // CMD=111: 職人の詳細情報
+  // リクエスト: 基礎データ(userId + cmd + username) + 職人名(alphabet)
+  // 返信: userId(LenLen) + cmd(Len) + 下の順に並べる（日時はCMD=82と同じ年月日時分。なければ -1）
+  //   [色]       職人の色(Len, 0=通常/1=青(公式)/2=緑/5=紫)
+  //   [コース]   投稿コース数(Len) 職人ポイント(Len, 全期間。CMD=18と同じ) 総いいね数(Len) 総プレイ回数(Len) 総挑戦回数(Len) 最初の投稿日(LenLen) 最新の投稿日(LenLen)
+  //   [バトル]   現在のレート(Len) 総バトル回数(Len) 総勝利回数(Len) 週間の勝利数(Len) 最終バトルプレイ時刻(LenLen)
+  //   [アカウント] 職人登録の日時(LenLen) 最終ログイン(LenLen) 週間プレイ時間(分, Len)
+  //   [不正検知] 不正いいね自動検知回数(Len)
+  // 対象の職人が存在しない場合は CMD=300 を返す（CMD=18,80と同じ）
+  if (cmd === CMD.GET_DETAILED_INFO) {
+    const { value: targetAuthor } = decodeAlphabet(s, pos);
+    if (!isValidStr(targetAuthor)) { console.warn("⚠️ 不正なauthor:", targetAuthor); return; }
+    const d = await db.getMakerDetail(targetAuthor);
+    if (!d) {
+      await sendCloud(setter, randomCloud(), encodeLenLen(parseInt(userId)) + encodeLen(300));
+      return;
+    }
+    const fromMin = m => m > 0 ? minutesToDateTimeInt(m) : -1;
+    const fromSec = t => t > 0 ? minutesToDateTimeInt(Math.floor((t * 1000 - Date.UTC(2000, 0, 1)) / 60000)) : -1;
+    const payload = encodeLenLen(parseInt(userId)) + encodeLen(CMD.GET_DETAILED_INFO)
+      + encodeLen(authorColorValue(targetAuthor, await db.isOfficialMaker(targetAuthor), await getAuthorColors()))
+      + encodeLen(d.courseCount) + encodeLen(d.makerPoint) + encodeLen(d.totalLikes) + encodeLen(d.totalPlays) + encodeLen(d.totalAttempts)
+      + encodeLenLen(fromMin(d.firstPostedMin)) + encodeLenLen(fromMin(d.latestPostedMin))
+      + encodeLen(d.rating) + encodeLen(d.matches) + encodeLen(d.wins) + encodeLen(d.weeklyWins)
+      + encodeLenLen(fromSec(d.lastPlayedAtSec))
+      + encodeLenLen(fromSec(d.registeredAtSec)) + encodeLenLen(fromSec(d.lastLoginAtSec)) + encodeLen(Math.floor(d.weeklyPlaySeconds / 60))
+      + encodeLen(d.fraudDetections);
+    await sendCloud(setter, randomCloud(), payload);
+    return;
+  }
+
   // CMD=110: プレイ時間ランキング（直近1週間のオンライン時間順）
   // リクエスト: 基礎データ + 最大件数(Len)
   // 返信: 1行ごとに 順位(Len) + 職人名(alphabet) + オンライン時間(分, Len。秒は切り捨て) + 職人名の色(Len) を並べて送り、最後にCMD=1000を送る
@@ -1332,7 +1364,12 @@ async function onMessage(name, value, setter, getOnlineUsers, meta = {}) {
 //   トークン(Bearer)を受け取り、以降のリクエストに付ける。
 //   許可するサイトは環境変数 APPLY_ALLOWED_ORIGIN（カンマ区切り。例: https://apply.example.com）で指定する。
 // ─────────────────────────────────────────────
-const APPLY_ALLOWED_ORIGINS = (process.env.APPLY_ALLOWED_ORIGIN || "").split(",").map(s => s.trim()).filter(Boolean);
+// ブラウザが送る Origin は「https://ホスト名」だけ（パスや末尾の / は付かない）なので、
+// 設定値にページのURL（https://neguchi-smm2.github.io/repo/ など）を書いても、オリジン部分だけを使って比較する
+const APPLY_ALLOWED_ORIGINS = (process.env.APPLY_ALLOWED_ORIGIN || "").split(",").map(s => s.trim()).filter(Boolean)
+  .map(s => { try { return new URL(s).origin; } catch (_) { return s.replace(/\/+$/, ""); } });
+if (APPLY_ALLOWED_ORIGINS.length === 0) console.warn("⚠️ 環境変数 APPLY_ALLOWED_ORIGIN が未設定です。申請サイトからの通信はブラウザに拒否されます");
+else console.log(`📝 申請サイトの許可オリジン: ${APPLY_ALLOWED_ORIGINS.join(", ")}`);
 const APPLY_TOKEN_TTL_MS    = 12 * 60 * 60 * 1000;      // ログインの有効時間（12時間）
 const APPLY_LOGIN_MAX_FAILS = 5;                         // この回数失敗したら一時的に受け付けない
 const APPLY_LOGIN_WINDOW_MS = 15 * 60 * 1000;            // 失敗を数える期間
@@ -1364,6 +1401,8 @@ function applyCors(req, res) {
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Max-Age", "600");
+  } else if (origin) {
+    console.warn(`⚠️ 申請API: 許可されていないオリジンからのリクエストです: ${origin}（許可: ${APPLY_ALLOWED_ORIGINS.join(", ") || "なし"}）`);
   }
 }
 

@@ -2271,6 +2271,80 @@ async function getOnlineTimeRanking(limit, offset = 0) {
 }
 
 // ─────────────────────────────────────────────
+// 職人の詳細情報（CMD=111）
+//   ・週間プレイ時間: 職人に紐づくユーザー名の、直近1週間のオンライン時間のうち最も長いもの（秒）
+//     紐づけは紫の判定と同じ: ログイン記録(90日以内・本登録済み)があるユーザー名はログインした職人だけ。
+//     ログイン記録がないユーザー名は、有効期限内の投稿と本登録で紐づける
+//   ・不正いいね自動検知回数: 自動検知の履歴(like_fraud_incidents)の全期間の件数。手動のリセットは数えない
+// 戻り値: 職人が存在しなければ null（コースの投稿も本登録もない）
+// ─────────────────────────────────────────────
+const AUTO_FRAUD_ACTIONS = ["trim", "reset_and_ban", "auto_purge", "auto_purge_reset", "auto_dup_like"];
+
+async function getMakerDetail(author) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const [courseRes, statsRes, weekWinsRes, acctRes, loginRes, fraudRes, onlineRes] = await Promise.all([
+    pool.query(
+      `SELECT COUNT(*) AS courses, COALESCE(SUM(like_count),0) AS likes, COALESCE(SUM(play_count),0) AS plays,
+              COALESCE(SUM(attempt_count),0) AS attempts, MIN(posted_at) AS first_at, MAX(posted_at) AS last_at
+       FROM courses WHERE author=$1`, [author]),
+    pool.query("SELECT rating, matches, wins, last_played_at FROM battle_stats WHERE author=$1", [author]),
+    pool.query("SELECT COUNT(*) AS cnt FROM battle_matches WHERE winner=$1 AND played_at >= $2", [author, nowSec - BATTLE_WEEK_SECONDS]),
+    pool.query("SELECT created_at FROM maker_accounts WHERE author=$1 AND status='confirmed' LIMIT 1", [author]),
+    pool.query("SELECT MAX(last_login_at) AS at FROM maker_login_records WHERE author=$1", [author]),
+    pool.query("SELECT COUNT(*) AS cnt FROM like_fraud_incidents WHERE author=$1 AND action = ANY($2::text[])", [author, AUTO_FRAUD_ACTIONS]),
+    pool.query(
+      `WITH login_users AS (
+         SELECT DISTINCT r.username FROM maker_login_records r
+         JOIN maker_accounts a ON a.author = r.author AND a.status = 'confirmed'
+         WHERE r.author = $1 AND r.last_login_at >= $2
+       ), any_login_users AS (
+         SELECT DISTINCT r.username FROM maker_login_records r
+         JOIN maker_accounts a ON a.author = r.author AND a.status = 'confirmed'
+         WHERE r.last_login_at >= $2
+       ), fallback_users AS (
+         SELECT c.username FROM courses c
+          WHERE c.author = $1
+            AND c.posted_at >= $3::bigint - (CASE WHEN c.username ~* '^player[0-9]{4}$' THEN $4::int ELSE $5::int END) * 24 * 60
+         UNION
+         SELECT username FROM maker_accounts WHERE author = $1 AND status = 'confirmed'
+       ), linked AS (
+         SELECT username FROM login_users
+         UNION
+         SELECT username FROM fallback_users WHERE username NOT IN (SELECT username FROM any_login_users)
+       )
+       SELECT COALESCE(MAX(s), 0)::int AS seconds FROM (
+         SELECT SUM(seconds) AS s FROM online_time_hourly
+         WHERE bucket > $6 AND username IN (SELECT username FROM linked) AND username <> ''
+         GROUP BY username
+       ) t`,
+      [author, nowSec - PURPLE_LOGIN_VALID_DAYS * 24 * 60 * 60, minutesSince2000(),
+       PURPLE_COURSE_VALID_DAYS_DEFAULT_NAME, PURPLE_COURSE_VALID_DAYS_CUSTOM_NAME,
+       currentOnlineBucket() - ONLINE_TIME_WINDOW_BUCKETS]
+    ),
+  ]);
+
+  const c = courseRes.rows[0];
+  const courseCount = parseInt(c.courses, 10);
+  if (courseCount === 0 && acctRes.rows.length === 0) return null;
+  const st = statsRes.rows[0];
+  const num = v => (v === null || v === undefined) ? 0 : parseInt(v, 10);
+  return {
+    courseCount,
+    makerPoint: Math.round(calcMakerPointAllTime(num(c.likes), num(c.plays), courseCount)), // 全期間の職人ポイント（CMD=18と同じ）
+    totalLikes: num(c.likes), totalPlays: num(c.plays), totalAttempts: num(c.attempts),
+    firstPostedMin: courseCount ? num(c.first_at) : 0,   // 2000年からの経過分
+    latestPostedMin: courseCount ? num(c.last_at) : 0,
+    rating: st ? st.rating : 0, matches: st ? st.matches : 0, wins: st ? st.wins : 0,
+    weeklyWins: num(weekWinsRes.rows[0].cnt),
+    lastPlayedAtSec: st ? num(st.last_played_at) : 0,    // Unix秒（0=なし）
+    registeredAtSec: acctRes.rows.length ? num(acctRes.rows[0].created_at) : 0,
+    lastLoginAtSec: num(loginRes.rows[0].at),
+    weeklyPlaySeconds: num(onlineRes.rows[0].seconds),
+    fraudDetections: num(fraudRes.rows[0].cnt),
+  };
+}
+
+// ─────────────────────────────────────────────
 // プレイ時間ランキング（CMD=110）: 直近1週間のオンライン時間が長いユーザー名の順
 //   ・紐づけと「飛ばす」判定は、紫の判定（analyzePurpleCandidates）と同じ
 //     （有効期限内のログイン記録・投稿・本登録だけで紐づける。公式職人が紐づく / 有効な紐づけがない場合は飛ばす）
@@ -3403,7 +3477,7 @@ module.exports = {
   BATTLE_MAX_PLAYERS, startBattleRoom, getBattleRoomInfo, getActiveBattleRoom, finishBattleRoom, settleExpiredBattleRooms, cleanupOldBattleRooms,
   recordAuthentication, getUnauthenticatedAuthors, cleanupOldBattleAuth, BATTLE_AUTH_VALID_SECONDS,
   getServerSetting, setServerSetting,
-  getPlaytimeRanking,
+  getPlaytimeRanking, getMakerDetail,
   checkMakerLogin, submitCourseApplication, listApplicationsByAuthor, hasAppliedToday,
   listCourseApplications, getApplicationStageData, reviewCourseApplication, APPLICATION_STATUSES,
   APPLICATION_COMMENT_MAX, APPLICATION_TITLE_MAX,
