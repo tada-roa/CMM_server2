@@ -2275,10 +2275,11 @@ async function getOnlineTimeRanking(limit, offset = 0) {
 //   ・週間プレイ時間: 職人に紐づくユーザー名の、直近1週間のオンライン時間のうち最も長いもの（秒）
 //     紐づけは紫の判定と同じ: ログイン記録(90日以内・本登録済み)があるユーザー名はログインした職人だけ。
 //     ログイン記録がないユーザー名は、有効期限内の投稿と本登録で紐づける
-//   ・不正いいね自動検知回数: 自動検知の履歴(like_fraud_incidents)の全期間の件数。手動のリセットは数えない
+//   ・不正いいね自動検知回数: 検知履歴(like_fraud_incidents)のうち、対応が「不正分のみ削除」「不正分いいね自動削除（職人単位）」の全期間の件数
 // 戻り値: 職人が存在しなければ null（コースの投稿も本登録もない）
 // ─────────────────────────────────────────────
-const AUTO_FRAUD_ACTIONS = ["trim", "reset_and_ban", "auto_purge", "auto_purge_reset", "auto_dup_like"];
+// 管理ページの「対応」が「不正分のみ削除」(trim) または「不正分いいね自動削除（職人単位）」(auto_purge) の履歴だけを数える
+const AUTO_FRAUD_ACTIONS = ["trim", "auto_purge"];
 
 async function getMakerDetail(author) {
   const nowSec = Math.floor(Date.now() / 1000);
