@@ -1433,6 +1433,15 @@ async function getStats() {
   return rows[0];
 }
 
+/**
+ * coursesテーブルのデータサイズ（バイト数）。テーブル本体とTOAST（長いstage_dataの保存領域）を含み、インデックスは含まない
+ * （psqlの \dt+ のSizeと同じ）。半角数字は1文字=1バイトなので、そのまま「半角数字の文字数」として使える。
+ */
+async function getCoursesTableSize() {
+  const { rows } = await pool.query("SELECT pg_table_size('courses') AS bytes");
+  return parseInt(rows[0].bytes, 10);
+}
+
 // ─────────────────────────────────────────────
 // 職人チャット
 // ─────────────────────────────────────────────
@@ -3513,7 +3522,7 @@ module.exports = {
   BATTLE_MAX_PLAYERS, startBattleRoom, getBattleRoomInfo, getActiveBattleRoom, finishBattleRoom, settleExpiredBattleRooms, cleanupOldBattleRooms,
   recordAuthentication, getUnauthenticatedAuthors, cleanupOldBattleAuth, BATTLE_AUTH_VALID_SECONDS,
   getServerSetting, setServerSetting,
-  getPlaytimeRanking, getMakerDetail,
+  getPlaytimeRanking, getMakerDetail, getCoursesTableSize,
   checkMakerLogin, isMakerLocked, submitCourseApplication, listApplicationsByAuthor, hasAppliedToday,
   listCourseApplications, getApplicationStageData, reviewCourseApplication, APPLICATION_STATUSES,
   APPLICATION_COMMENT_MAX, APPLICATION_TITLE_MAX,

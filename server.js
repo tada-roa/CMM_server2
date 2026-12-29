@@ -1165,6 +1165,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
     const battleCounts = await db.getBattleCounts().catch(() => ({ weekly: 0, allTime: 0 }));
     // サーバーバージョン: CMD=-10の定期送信と同じ値（server_settingsのserver_version）。未設定・整数でないときは0
     const serverVersion = parseInt(await db.getServerSetting("server_version").catch(() => null), 10);
+    const coursesTableSize = await db.getCoursesTableSize().catch(() => 0);
     const payload = encodeLenLen(parseInt(userId))
       + encodeLen(CMD.GET_STATS)
       + encodeLen(parseInt(stats.total_courses))
@@ -1182,6 +1183,7 @@ async function handleRequest(s, setter, getOnlineUsers) {
       + encodeLen(registeredMakers || 0)                      // 登録職人数
       + encodeLen(battleCounts.weekly || 0)                   // 週間バトル回数（直近7日間の試合数）
       + encodeLen(battleCounts.allTime || 0)                  // 全期間バトル回数
+      + encodeLen(coursesTableSize)                           // coursesテーブルのデータサイズ（バイト数＝半角数字の文字数）
       + encodeLen(Number.isInteger(serverVersion) ? serverVersion : 0); // サーバーバージョン
     await sendCloud(setter, randomCloud(), payload);
     return;
